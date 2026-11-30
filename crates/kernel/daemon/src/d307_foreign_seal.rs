@@ -79,7 +79,7 @@ fn failed_stream(message: &str, with_created: bool) -> String {
 fn has_seal(body: &Value, seal: &str) -> bool {
     body["input"].as_array().is_some_and(|input| {
         input.iter().any(|item| {
-            item["type"] == "reasoning" && item["encrypted_content"] == Value::from(seal)
+            item["type"] == "reasoning" && item["encrypted_content"].as_str() == Some(seal)
         })
     })
 }
@@ -208,7 +208,7 @@ async fn ask(live: &Live, seals: &[&str], turn: u64) -> Result<String, String> {
     let routed = live
         .snapshot
         .load()
-        .dispatch_with_context(&request, &protocol(), Some(&conversation), None)
+        .dispatch_with_context(&request, protocol(), Some(&conversation), None)
         .await
         .map_err(|error| error.to_string())?;
     let Completion::Raw(mut stream) = routed.completion else {
