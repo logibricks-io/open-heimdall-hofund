@@ -8,6 +8,7 @@ use hofund_ir::{
 
 /// Converts one whole response to canonical events for the target encoder.
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub fn response_events(response: Response, encoder_protocol: &str) -> Vec<StreamEvent> {
     let mut events = Vec::new();
     let initial_usage = response.usage.clone().map(|mut usage| {
@@ -104,13 +105,13 @@ pub fn response_events(response: Response, encoder_protocol: &str) -> Vec<Stream
         }
         events.push(StreamEvent::ContentBlockStop(ContentBlockStop {
             index,
-            extensions: Default::default(),
+            extensions: hofund_ir::Extensions::default(),
         }));
     }
     events.push(StreamEvent::MessageDelta(MessageDelta {
         stop: response.stop,
         usage: response.usage,
-        extensions: Default::default(),
+        extensions: hofund_ir::Extensions::default(),
     }));
     events.push(StreamEvent::MessageStop(MessageStop::default()));
     events

@@ -138,6 +138,7 @@ enum Method {
 
 /// Where and how [`execute`] sends a call. [`Debug`] omits header values.
 #[derive(Clone)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct Target {
     protocol: ProtocolId,
     base_url: String,
@@ -438,6 +439,7 @@ fn folds_any(request: &Request) -> bool {
 }
 
 /// A 2xx response from [`send`] whose body is not read yet.
+#[allow(clippy::struct_excessive_bools)]
 pub struct Sent {
     response: HttpResponse,
     codec: &'static dyn Codec,
@@ -461,6 +463,8 @@ impl fmt::Debug for Sent {
             .field("codec", &self.codec.id())
             .field("cross_protocol", &self.cross_protocol)
             .field("streaming", &self.streaming)
+            .field("asked_whole", &self.asked_whole)
+            .field("inbound", &self.inbound)
             .field("unwrap", &self.unwrap.is_some())
             .field("watch", &self.watch.as_ref().map(|(limit, _)| *limit))
             .field("observe", &self.observe.is_some())
