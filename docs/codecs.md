@@ -584,7 +584,7 @@ optional.
 | `total_tokens` | omitted | `total_tokens` | `total_tokens` | `totalTokenCount` |
 | `cache_read_tokens` | `cache_read_input_tokens` | `prompt_tokens_details.cached_tokens` | `input_tokens_details.cached_tokens` | `cachedContentTokenCount` |
 | `cache_write_tokens` | `cache_creation_input_tokens` | omitted | omitted | omitted |
-| `reasoning_tokens` | omitted | `completion_tokens_details.reasoning_tokens` | `output_tokens_details.reasoning_tokens` | `thoughtsTokenCount` |
+| `reasoning_tokens` | `output_tokens_details.thinking_tokens` | `completion_tokens_details.reasoning_tokens` | `output_tokens_details.reasoning_tokens` | `thoughtsTokenCount` |
 
 Chat Completions also reads a top-level `usage.reasoning_tokens` when
 `completion_tokens_details` is absent or its `reasoning_tokens` is zero. A
@@ -845,6 +845,15 @@ signature, and drops `redacted` and `data`.
 text has no IR field, so it stays on that part's extension bag and is written
 back beside `functionCall` or `text`. `thought: true` beside a function call
 is kept on the call bag. It is not a second thinking part.
+
+For a translated whole reply, request-aware encoding writes thinking parts only
+when `generationConfig.thinkingConfig.includeThoughts` is true. No generation
+config, a budget alone, or an explicit false omits them. Thought usage remains
+on `usageMetadata.thoughtsTokenCount`; a thought-only reply keeps its model
+candidate and finish reason with an empty parts array. Stream encoding still
+writes thinking parts, and a same-protocol raw relay does not use this filter.
+The request-independent `encode_response` also remains unfiltered for ordinary
+codec round trips. Tests `d310_thoughts_*` use Chat and Messages fixtures only.
 
 Function declarations live under `tools[].functionDeclarations` (`name`,
 `description`, `parameters`). Other keys on a declaration stay on the tool
