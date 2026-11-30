@@ -649,6 +649,7 @@ pub(crate) struct Sent<'a> {
     cross_protocol: bool,
     codec: &'a dyn Codec,
     allocation_quota_rate: bool,
+    buffered: Vec<bytes::Bytes>,
 }
 
 impl Sent<'_> {
@@ -660,6 +661,7 @@ impl Sent<'_> {
                 self.streaming,
                 self.codec,
                 self.allocation_quota_rate,
+                self.buffered,
             )
             .await;
         }
@@ -667,8 +669,9 @@ impl Sent<'_> {
         // except a served `service_tier`.
         if self.streaming {
             let codec = self.codec;
+            let head = futures_util::stream::iter(self.buffered.into_iter().map(Ok));
             let events = SseEvents::new(
-                self.response.bytes_stream(),
+                head.chain(self.response.bytes_stream()),
                 codec.stream_decoder(),
                 self.cross_protocol,
             );
@@ -748,110 +751,189 @@ async fn send<'a>(
     let mut replacement_retried = false;
     let mut beta_retried = false;
     let mut thinking_back_retried = false;
-    while !response.status().is_success() {
-        let status = response.status();
-        let retry_after = explicit_retry_after(response.headers());
-        let reset_after = reset_after(response.headers());
-        let bytes = response.bytes().await.unwrap_or_default();
-        if status.as_u16() == 400
-            && !cross_protocol
-            && codec.id() == "openai-responses"
-            && let Some(field) = hofund_quirks::refused_passthrough(&bytes)
-        {
-            let (stripped, changed) = hofund_quirks::without_passthrough(&body, &field);
-            if changed && upstream.state.learn_passthrough(&field) {
+    loop {
+        while !response.status().is_success() {
+            let status = response.status();
+            let retry_after = explicit_retry_after(response.headers());
+            let reset_after = reset_after(response.headers());
+            let bytes = response.bytes().await.unwrap_or_default();
+            if status.as_u16() == 400
+                && !cross_protocol
+                && codec.id() == "openai-responses"
+                && let Some(field) = hofund_quirks::refused_passthrough(&bytes)
+            {
+                let (stripped, changed) = hofund_quirks::without_passthrough(&body, &field);
+                if changed && upstream.state.learn_passthrough(&field) {
+                    body = stripped;
+                    response = send_json(upstream, url, body.clone(), outbound.clone()).await?;
+                    continue;
+                }
+            }
+            if status.as_u16() == 400 && !root_retried && hofund_quirks::root_union_refusal(&bytes)
+            {
+                let (folded, changed) = hofund_quirks::fold_encoded(codec.id(), &body);
+                if changed {
+                    root_retried = true;
+                    upstream.state.learn_root_union(&model);
+                    body = folded;
+                    response = send_json(upstream, url, body.clone(), outbound.clone()).await?;
+                    continue;
+                }
+            }
+            if status.as_u16() == 400
+                && codec.id() == "openai-chat"
+                && !token_retried
+                && let Some(wanted) = hofund_quirks::token_field_wanted(&bytes)
+            {
+                let (renamed, changed) = hofund_quirks::with_token_field(&body, wanted);
+                if changed {
+                    token_retried = true;
+                    upstream.state.learn_token_field(wanted);
+                    body = renamed;
+                    response = send_json(upstream, url, body.clone(), outbound.clone()).await?;
+                    continue;
+                }
+            }
+            if !beta_retried
+                && matches!(status.as_u16(), 400 | 422)
+                && codec.id() == "anthropic-messages"
+                && let Some(stripped) =
+                    hofund_quirks::retry_without_refused_betas(&upstream.state, &whole, &bytes)
+            {
+                beta_retried = true;
                 body = stripped;
                 response = send_json(upstream, url, body.clone(), outbound.clone()).await?;
                 continue;
             }
-        }
-        if status.as_u16() == 400 && !root_retried && hofund_quirks::root_union_refusal(&bytes) {
-            let (folded, changed) = hofund_quirks::fold_encoded(codec.id(), &body);
-            if changed {
-                root_retried = true;
-                upstream.state.learn_root_union(&model);
-                body = folded;
+            if !thinking_back_retried
+                && status.as_u16() == 400
+                && hofund_quirks::thinking_back_refusal(&String::from_utf8_lossy(&bytes))
+                && let Some(model) = model_from_body(&whole)
+                && upstream.state.learn_thinking_back(&model)
+            {
+                let filled = hofund_quirks::fill_thinking_back(codec.id(), &whole);
+                if filled != whole {
+                    thinking_back_retried = true;
+                    body = filled;
+                    response = send_json(upstream, url, body.clone(), outbound.clone()).await?;
+                    continue;
+                }
+            }
+            if !replacement_retried
+                && matches!(status.as_u16(), 400 | 404 | 422)
+                && let Some(replacement) = hook.and_then(|hook| {
+                    hook.retry(route, status.as_u16(), &bytes[..bytes.len().min(1 << 20)])
+                })
+            {
+                replacement_retried = true;
+                body = replacement;
                 response = send_json(upstream, url, body.clone(), outbound.clone()).await?;
                 continue;
             }
-        }
-        if status.as_u16() == 400
-            && codec.id() == "openai-chat"
-            && !token_retried
-            && let Some(wanted) = hofund_quirks::token_field_wanted(&bytes)
-        {
-            let (renamed, changed) = hofund_quirks::with_token_field(&body, wanted);
-            if changed {
-                token_retried = true;
-                upstream.state.learn_token_field(wanted);
-                body = renamed;
-                response = send_json(upstream, url, body.clone(), outbound.clone()).await?;
-                continue;
+            let refused = delta
+                && matches!(status.as_u16(), 400 | 404 | 422)
+                && hook.is_some_and(|hook| {
+                    hook.refused(route, status.as_u16(), &bytes[..bytes.len().min(1 << 20)])
+                });
+            if refused {
+                response = send_json(upstream, url, whole.clone(), outbound.clone()).await?;
+                if !response.status().is_success() {
+                    return Err(response_error(response, upstream.allocation_quota_rate).await);
+                }
+            } else {
+                return Err(refusal(
+                    status.as_u16(),
+                    retry_after,
+                    reset_after,
+                    &bytes,
+                    upstream.allocation_quota_rate,
+                ));
             }
         }
-        if !beta_retried
-            && matches!(status.as_u16(), 400 | 422)
-            && codec.id() == "anthropic-messages"
-            && let Some(stripped) =
-                hofund_quirks::retry_without_refused_betas(&upstream.state, &whole, &bytes)
-        {
-            beta_retried = true;
-            body = stripped;
-            response = send_json(upstream, url, body.clone(), outbound.clone()).await?;
-            continue;
-        }
-        if !thinking_back_retried
-            && status.as_u16() == 400
-            && hofund_quirks::thinking_back_refusal(&String::from_utf8_lossy(&bytes))
-            && let Some(model) = model_from_body(&whole)
-            && upstream.state.learn_thinking_back(&model)
-        {
-            let filled = hofund_quirks::fill_thinking_back(codec.id(), &whole);
-            if filled != whole {
-                thinking_back_retried = true;
-                body = filled;
-                response = send_json(upstream, url, body.clone(), outbound.clone()).await?;
-                continue;
-            }
-        }
-        if !replacement_retried
-            && matches!(status.as_u16(), 400 | 404 | 422)
-            && let Some(replacement) = hook.and_then(|hook| {
-                hook.retry(route, status.as_u16(), &bytes[..bytes.len().min(1 << 20)])
-            })
-        {
-            replacement_retried = true;
-            body = replacement;
-            response = send_json(upstream, url, body.clone(), outbound.clone()).await?;
-            continue;
-        }
-        let refused = delta
-            && matches!(status.as_u16(), 400 | 404 | 422)
-            && hook.is_some_and(|hook| {
-                hook.refused(route, status.as_u16(), &bytes[..bytes.len().min(1 << 20)])
-            });
-        if refused {
-            response = send_json(upstream, url, whole.clone(), outbound.clone()).await?;
-            if !response.status().is_success() {
-                return Err(response_error(response, upstream.allocation_quota_rate).await);
+        let buffered = if streaming {
+            match stream_prefix(&mut response, codec, route, hook, !replacement_retried).await? {
+                StreamPrefix::Ready(buffered) => buffered,
+                StreamPrefix::Retry(replacement) => {
+                    replacement_retried = true;
+                    body = replacement;
+                    response = send_json(upstream, url, body.clone(), outbound.clone()).await?;
+                    continue;
+                }
             }
         } else {
-            return Err(refusal(
-                status.as_u16(),
-                retry_after,
-                reset_after,
-                &bytes,
-                upstream.allocation_quota_rate,
-            ));
+            Vec::new()
+        };
+        return Ok(Sent {
+            response,
+            streaming,
+            cross_protocol,
+            codec,
+            allocation_quota_rate: upstream.allocation_quota_rate,
+            buffered,
+        });
+    }
+}
+
+enum StreamPrefix {
+    Ready(Vec<bytes::Bytes>),
+    Retry(Vec<u8>),
+}
+
+async fn stream_prefix(
+    response: &mut reqwest::Response,
+    codec: &dyn Codec,
+    route: &crate::AttemptRoute,
+    hook: Option<&dyn crate::AttemptHook>,
+    allow_retry: bool,
+) -> Result<StreamPrefix, ProviderError> {
+    let Some(hook) = hook else {
+        return Ok(StreamPrefix::Ready(Vec::new()));
+    };
+    let mut decoder = codec.stream_decoder();
+    let mut buffered = Vec::new();
+    let mut prefix = Vec::new();
+    loop {
+        let Some(chunk) = response.chunk().await.map_err(map_body)? else {
+            break;
+        };
+        let events = match decoder.push(&chunk) {
+            Ok(events) => events,
+            Err(_) => {
+                buffered.push(chunk);
+                break;
+            }
+        };
+        buffered.push(chunk.clone());
+        prefix.extend_from_slice(&chunk);
+        if prefix.len() > 1 << 20 {
+            break;
+        }
+        let content = events.iter().any(stream_content);
+        if allow_retry
+            && !content
+            && String::from_utf8_lossy(&prefix).contains("response.failed")
+            && let Some(replacement) = hook.retry(route, 200, &prefix)
+        {
+            return Ok(StreamPrefix::Retry(replacement));
+        }
+        if events.iter().any(stream_commits) {
+            break;
         }
     }
-    Ok(Sent {
-        response,
-        streaming,
-        cross_protocol,
-        codec,
-        allocation_quota_rate: upstream.allocation_quota_rate,
-    })
+    Ok(StreamPrefix::Ready(buffered))
+}
+
+fn stream_content(event: &hofund_ir::StreamEvent) -> bool {
+    match event {
+        hofund_ir::StreamEvent::MessageStart(_)
+        | hofund_ir::StreamEvent::MessageDelta(_)
+        | hofund_ir::StreamEvent::MessageStop(_)
+        | hofund_ir::StreamEvent::ContentBlockStart(_)
+        | hofund_ir::StreamEvent::ContentBlockStop(_)
+        | hofund_ir::StreamEvent::Ping(_) => false,
+        hofund_ir::StreamEvent::Unknown(unknown) => unknown.name != "response.failed",
+        _ => true,
+    }
 }
 
 async fn response_error(response: reqwest::Response, allocation_quota_rate: bool) -> ProviderError {
@@ -905,9 +987,10 @@ pub(crate) async fn raw_completion(
     streaming: bool,
     codec: &dyn Codec,
     allocation_quota_rate: bool,
+    buffered: Vec<bytes::Bytes>,
 ) -> Result<Completion, ProviderError> {
     if streaming {
-        return raw_stream(response, codec).await;
+        return raw_stream(response, codec, buffered).await;
     }
     let bytes = response.bytes().await.map_err(map_body)?;
     if let Some(error) = hofund_plugin_sdk::transport::carried_error(&bytes, allocation_quota_rate)
@@ -925,8 +1008,10 @@ pub(crate) async fn raw_completion(
 async fn raw_stream(
     response: reqwest::Response,
     codec: &dyn Codec,
+    buffered: Vec<bytes::Bytes>,
 ) -> Result<Completion, ProviderError> {
-    let mut incoming = response.bytes_stream();
+    let head = futures_util::stream::iter(buffered.into_iter().map(Ok));
+    let mut incoming = head.chain(response.bytes_stream());
     let mut decoder = codec.stream_decoder();
     let mut buffered = Vec::new();
     loop {

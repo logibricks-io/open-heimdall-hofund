@@ -31,7 +31,8 @@ pub trait AttemptHook: Send + Sync {
         false
     }
 
-    /// Returns a replacement body for one same-member retry after a refusal.
+    /// Returns a replacement body for one same-member retry after a refusal,
+    /// including a pre-content failure frame in a successful stream.
     fn retry(&self, route: &AttemptRoute, status: u16, body: &[u8]) -> Option<Vec<u8>> {
         let _ = (route, status, body);
         None

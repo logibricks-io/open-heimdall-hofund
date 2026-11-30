@@ -73,6 +73,8 @@ mod d271_rest_release;
 mod d273_restricted_failover;
 #[cfg(test)]
 mod d278_agent_accounts;
+#[cfg(test)]
+mod d307_foreign_seal;
 mod effort_variants;
 mod events;
 mod log_tail;
