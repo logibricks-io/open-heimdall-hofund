@@ -2312,9 +2312,8 @@ mod tests {
             None,
         )
         .await;
-        let error = match result {
-            Err(error) => error,
-            Ok(_) => panic!("error envelope became a stream"),
+        let Err(error) = result else {
+            panic!("error envelope became a stream");
         };
         assert_eq!(error.status(), expected.status());
     }
@@ -2393,9 +2392,8 @@ mod tests {
             None,
         )
         .await;
-        let error = match result {
-            Err(error) => error,
-            Ok(_) => panic!("event error became a successful stream"),
+        let Err(error) = result else {
+            panic!("event error became a successful stream");
         };
         assert_eq!(error.status(), Some(502));
     }
