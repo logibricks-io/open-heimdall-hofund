@@ -657,6 +657,15 @@ pub(crate) struct Sent<'a> {
     allocation_quota_rate: bool,
 }
 
+fn is_event_stream(response: &reqwest::Response) -> bool {
+    response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("text/event-stream"))
+}
+
 impl Sent<'_> {
     /// Reads or streams the successful response into a completion.
     pub(crate) async fn complete(self) -> Result<Completion, ProviderError> {
@@ -672,7 +681,7 @@ impl Sent<'_> {
         }
         // Cross-protocol only. Extensions are stripped on the way back,
         // except a served `service_tier`.
-        if self.streaming && self.asked_whole {
+        if self.streaming && self.asked_whole && !is_event_stream(&self.response) {
             let bytes = self.response.bytes().await.map_err(map_body)?;
             if crate::stream_off::is_stream(&bytes) {
                 let codec = self.codec;
@@ -883,7 +892,11 @@ async fn send<'a>(
             })
         {
             replacement_retried = true;
-            body = replacement;
+            body = if asked_whole {
+                crate::stream_off::whole_request_body(codec, replacement)
+            } else {
+                replacement
+            };
             response = send_json(upstream, url, body.clone(), outbound.clone()).await?;
             continue;
         }
@@ -970,7 +983,7 @@ pub(crate) async fn raw_completion(
     codec: &dyn Codec,
     allocation_quota_rate: bool,
 ) -> Result<Completion, ProviderError> {
-    if streaming && !asked_whole {
+    if streaming && (!asked_whole || is_event_stream(&response)) {
         return raw_stream(response, codec).await;
     }
     let bytes = response.bytes().await.map_err(map_body)?;

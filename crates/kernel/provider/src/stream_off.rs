@@ -18,8 +18,17 @@ pub(crate) fn response_events(response: Response) -> Vec<StreamEvent> {
         usage: initial_usage,
         extensions: response.extensions,
     }));
-    for (offset, part) in response.message.content.into_iter().enumerate() {
-        let index = u32::try_from(offset).unwrap_or(u32::MAX);
+    let mut next_block_index = 2_u32;
+    for part in response.message.content {
+        let index = match &part {
+            ContentPart::Text(_) => 0,
+            ContentPart::Thinking(_) => 1,
+            _ => {
+                let index = next_block_index;
+                next_block_index = next_block_index.saturating_add(1);
+                index
+            }
+        };
         let (block, extensions) = match &part {
             ContentPart::Text(part) => (BlockStart::Text, part.extensions.clone()),
             ContentPart::Thinking(part) => (
