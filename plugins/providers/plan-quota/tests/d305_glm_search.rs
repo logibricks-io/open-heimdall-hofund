@@ -253,3 +253,126 @@ fn d305_http_error_is_redacted() {
     assert!(error.message().contains("[redacted]"));
     assert_eq!(host.http().calls().len(), 1);
 }
+
+#[test]
+fn d305_redacts_a_key_straddling_the_error_clip_boundary() {
+    let (_root, host) = host();
+    let said = format!("{}{KEY} trailing text", "x".repeat(494));
+    queue_session(
+        &host,
+        json!({"content":[{"type":"text","text":said}],"isError":true}),
+        false,
+    );
+    let error = block_on(glm_search(
+        host.context(),
+        &query(),
+        "zhipu",
+        "latest go",
+        5,
+    ))
+    .expect_err("tool refusal");
+    assert!(!error.message().contains("sk-glm"));
+    assert!(error.message().contains("[redac"));
+}
+
+#[test]
+fn d305_markup_normalization_preserves_unclosed_text_and_falls_back() {
+    let (_root, host) = host();
+    let list = json!([{
+        "title":"<b></b>",
+        "media":"AT&amp;T",
+        "link":"https://example.test/result",
+        "content":"score < 10 &amp; rising"
+    }]);
+    queue_session(
+        &host,
+        json!({"content":[{"type":"text","text":list.to_string()}]}),
+        false,
+    );
+    let hits = block_on(glm_search(
+        host.context(),
+        &query(),
+        "zhipu",
+        "latest go",
+        5,
+    ))
+    .expect("search succeeds");
+    assert_eq!(hits[0].title(), "AT&T");
+    assert_eq!(hits[0].text(), "score < 10 & rising");
+}
+
+#[test]
+fn d305_json_rpc_tool_not_found_is_an_error_and_closes_the_session() {
+    let (_root, host) = host();
+    host.http().enqueue_response(
+        200,
+        &[
+            ("mcp-session-id", "sess-1"),
+            ("content-type", "application/json"),
+        ],
+        json!({"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26"}}).to_string(),
+    );
+    host.http().enqueue_response(202, &[], Vec::new());
+    host.http().enqueue_response(
+        200,
+        &[("content-type", "application/json")],
+        json!({"jsonrpc":"2.0","id":2,"error":{"code":-32602,"message":"Tool not found"}})
+            .to_string(),
+    );
+    host.http().enqueue_response(200, &[], Vec::new());
+    let error = block_on(glm_search(
+        host.context(),
+        &query(),
+        "zhipu",
+        "latest go",
+        5,
+    ))
+    .expect_err("JSON-RPC refusal");
+    assert!(error.message().contains("Tool not found"));
+    assert!(!error.message().contains("no results"));
+    let calls = host.http().calls();
+    assert_eq!(calls.len(), 4);
+    assert_eq!(calls[3].method(), "DELETE");
+}
+
+#[test]
+fn d305_initialize_failure_closes_a_stored_session() {
+    let (_root, host) = host();
+    host.http().enqueue_response(
+        500,
+        &[
+            ("mcp-session-id", "sess-1"),
+            ("content-type", "application/json"),
+        ],
+        json!({"error":{"message":"initialize failed"}}).to_string(),
+    );
+    host.http().enqueue_response(200, &[], Vec::new());
+    let error = block_on(glm_search(
+        host.context(),
+        &query(),
+        "zhipu",
+        "latest go",
+        5,
+    ))
+    .expect_err("initialize refusal");
+    assert_eq!(error.status(), Some(500));
+    let calls = host.http().calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1].method(), "DELETE");
+    assert_eq!(calls[1].header("mcp-session-id"), Some("sess-1"));
+}
+
+#[test]
+fn d305_search_endpoint_strips_url_userinfo() {
+    let endpoint = glm_search_endpoint(
+        "http://user:proxy-secret@127.0.0.1:43210/api/coding/paas/v4",
+        "zhipu",
+    )
+    .expect("eligible custom-host base");
+    assert!(!endpoint.contains("user"));
+    assert!(!endpoint.contains("proxy-secret"));
+    assert_eq!(
+        endpoint,
+        "http://127.0.0.1:43210/api/mcp/web_search_prime/mcp"
+    );
+}
