@@ -107,12 +107,16 @@ pub(crate) fn response_events(response: Response) -> Vec<StreamEvent> {
     events
 }
 
-pub(crate) fn whole_as_stream(codec: &dyn Codec, bytes: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn is_stream(bytes: &[u8]) -> bool {
     let trimmed = trim_ascii(bytes);
-    if trimmed.starts_with(b"data:") || trimmed.starts_with(b"event:") || trimmed.starts_with(b":")
-    {
+    trimmed.starts_with(b"data:") || trimmed.starts_with(b"event:") || trimmed.starts_with(b":")
+}
+
+pub(crate) fn whole_as_stream(codec: &dyn Codec, bytes: &[u8]) -> Option<Vec<u8>> {
+    if is_stream(bytes) {
         return Some(bytes.to_vec());
     }
+    let trimmed = trim_ascii(bytes);
     if codec.id() == "generative-language" {
         return generative_stream(trimmed);
     }

@@ -307,6 +307,39 @@ async fn d312_unexpected_or_already_streamed_bodies_pass_through() {
 }
 
 #[tokio::test]
+async fn d312_streamed_anyway_uses_normal_cross_protocol_translation() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(concat!(
+                    "data: {\"id\":\"c\",\"model\":\"demo\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"pong\"}}]}\n\n",
+                    "data: {\"id\":\"c\",\"model\":\"demo\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                )),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let mut endpoint = Endpoint::new("whole", format!("{}/v1", server.uri()));
+    endpoint.stream_off = true;
+    let provider = OpenAiCompat::new(OpenAiProtocol::Chat, endpoint).expect("adapter");
+    let completion = provider
+        .execute(request(true), "anthropic-messages")
+        .await
+        .expect("streamed anyway");
+    assert_eq!(
+        completion_text(completion, "anthropic-messages").await,
+        "pong"
+    );
+    let seen = server.received_requests().await.expect("request");
+    let body: Value = serde_json::from_slice(&seen[0].body).expect("json");
+    assert_eq!(body["stream"], json!(false));
+}
+
+#[tokio::test]
 async fn d312_generative_array_becomes_one_data_event_per_response() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))

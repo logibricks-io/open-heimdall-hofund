@@ -674,6 +674,15 @@ impl Sent<'_> {
         // except a served `service_tier`.
         if self.streaming && self.asked_whole {
             let bytes = self.response.bytes().await.map_err(map_body)?;
+            if crate::stream_off::is_stream(&bytes) {
+                let codec = self.codec;
+                let events = SseEvents::new(
+                    futures_util::stream::iter([Ok::<_, reqwest::Error>(bytes)]),
+                    codec.stream_decoder(),
+                    self.cross_protocol,
+                );
+                return Ok(tag_codec(codec, Completion::Stream(Box::pin(events))));
+            }
             if let Some(error) =
                 hofund_plugin_sdk::transport::carried_error(&bytes, self.allocation_quota_rate)
             {
