@@ -322,8 +322,11 @@ impl Decoder {
         let reasoning = take_string(&mut delta, "reasoning_content")?;
         let extra_reasoning = take_saying(&mut delta, "reasoning");
         let reasoning_text = take_saying(&mut delta, "reasoning_text");
-        let has_preferred_reasoning =
-            reasoning.as_ref().is_some_and(|text| !text.is_empty()) || extra_reasoning.is_some();
+        let has_preferred_reasoning = reasoning.as_ref().is_some_and(|text| !text.is_empty())
+            || extra_reasoning
+                .as_ref()
+                .and_then(Value::as_str)
+                .is_some_and(|text| !text.is_empty());
         if let Some(content) = take_content_string(&mut delta)?
             && !content.is_empty()
         {
@@ -973,8 +976,11 @@ fn decode_message(value: Value) -> Result<Message, CodecError> {
     let reasoning = take_string(&mut object, "reasoning_content")?;
     let extra_reasoning = take_saying(&mut object, "reasoning");
     let reasoning_text = take_saying(&mut object, "reasoning_text");
-    let has_preferred_reasoning =
-        reasoning.as_ref().is_some_and(|text| !text.is_empty()) || extra_reasoning.is_some();
+    let has_preferred_reasoning = reasoning.as_ref().is_some_and(|text| !text.is_empty())
+        || extra_reasoning
+            .as_ref()
+            .and_then(Value::as_str)
+            .is_some_and(|text| !text.is_empty());
     let reasoning_details = take_saying(&mut object, "reasoning_details");
     let refusal = take_string(&mut object, "refusal")?;
     let function_call = take_saying(&mut object, "function_call");

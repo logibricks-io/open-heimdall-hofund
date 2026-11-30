@@ -395,6 +395,8 @@ struct ChatDelta {
     #[serde(default, deserialize_with = "null_as_default")]
     reasoning: Value,
     #[serde(default, deserialize_with = "null_as_default")]
+    reasoning_text: Value,
+    #[serde(default, deserialize_with = "null_as_default")]
     tool_calls: Value,
     #[serde(default, deserialize_with = "null_as_default")]
     function_call: Value,
@@ -506,13 +508,16 @@ fn timing_kind(event: &[u8]) -> (bool, bool, bool, bool) {
             let mut reasoning = false;
             for choice in &v.choices {
                 let delta = &choice.delta;
-                reasoning =
-                    reasoning || filled(&delta.reasoning_content) || filled(&delta.reasoning);
+                reasoning = reasoning
+                    || filled(&delta.reasoning_content)
+                    || filled(&delta.reasoning)
+                    || filled(&delta.reasoning_text);
                 if filled(&delta.content) || filled(&delta.refusal) {
                     return (true, true, reasoning, hidden);
                 }
                 if filled(&delta.reasoning_content)
                     || filled(&delta.reasoning)
+                    || filled(&delta.reasoning_text)
                     || filled(&delta.tool_calls)
                     || filled(&delta.function_call)
                 {
@@ -767,6 +772,22 @@ data: {"type":"response.output_item.added","item":{"type":"reasoning","encrypted
         let (content, _, _, hidden) = timing_kind(&item);
         assert!(!content);
         assert!(hidden);
+    }
+
+    #[test]
+    fn d311_raw_reasoning_text_records_content_and_reasoning() {
+        let event = br#"data: {"choices":[{"delta":{"reasoning_text":"thought"}}]}
+
+"#;
+        assert_eq!(timing_kind(event), (true, false, true, false));
+        let mut timing = StreamTiming::new(Instant::now());
+        timing.ingest_raw(event);
+        assert!(timing.first_content_ms.is_some());
+        assert!(timing.first_reasoning_ms.is_some());
+        assert!(timing.first_text_ms.is_none());
+        let fields = timing.finish_fields(0).expect("fields");
+        assert!(fields.0.is_some());
+        assert!(fields.1.is_none());
     }
 
     #[test]

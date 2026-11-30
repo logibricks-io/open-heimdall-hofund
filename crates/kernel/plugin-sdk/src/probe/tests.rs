@@ -102,6 +102,16 @@ fn a_report_reads_2xx_bodies_and_streams() {
 }
 
 #[test]
+fn d311_reasoning_text_stream_is_output() {
+    let stream = br#"data: {"choices":[{"delta":{"reasoning_text":"thought"}}]}
+
+"#;
+    let report = stream_report(stream).expect("stream");
+    assert!(report.snippet().contains("reasoning_text"));
+    assert!(report.snippet().contains("thought"));
+}
+
+#[test]
 fn extra_body_keys_replace_top_level_keys() {
     let query = ProbeQuery::new(ProtocolId::GENERATIVE_LANGUAGE, "m")
         .expect("query")
