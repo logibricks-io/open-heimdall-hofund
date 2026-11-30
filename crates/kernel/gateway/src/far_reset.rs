@@ -13,6 +13,7 @@ use super::{
     endpoints::{match_count, match_generate},
 };
 use hofund_codec::Codec;
+use hofund_plugin_api::responses_ws as wire;
 
 const FAR_WAIT: Duration = Duration::from_secs(300);
 const BODY_MOST: usize = 64 * 1024;
@@ -90,12 +91,12 @@ async fn shape_at(response: Response, codec: &dyn Codec, now: SystemTime) -> Res
     let has_client_header = parts
         .headers
         .keys()
-        .any(|name| name.as_str().starts_with("x-codex-"));
+        .any(|name| name.as_str().starts_with(wire::CLIENT_HEADER_PREFIX));
     if !has_client_header
         && let Some(message) = rewritten.promo_message
         && let Ok(value) = header::HeaderValue::from_str(&message)
     {
-        parts.headers.insert("x-codex-promo-message", value);
+        parts.headers.insert(wire::PROMO_MESSAGE_HEADER, value);
     }
     Response::from_parts(parts, Body::from(rewritten.body))
 }
@@ -204,12 +205,11 @@ mod tests {
 "#
         .to_vec();
         let mut response = far_response(own.clone());
-        response.headers_mut().insert(
-            "x-codex-primary-used-percent",
-            HeaderValue::from_static("100"),
-        );
+        response
+            .headers_mut()
+            .insert(wire::PLAN_TYPE_HEADER, HeaderValue::from_static("plus"));
         let response = shape_at(response, &OpenAiResponses, now()).await;
-        assert!(response.headers().get("x-codex-promo-message").is_none());
+        assert!(response.headers().get(wire::PROMO_MESSAGE_HEADER).is_none());
         assert_eq!(body(response).await, own);
 
         let long = format!(
@@ -246,9 +246,9 @@ mod tests {
         let mut response = far_response(original);
         response
             .headers_mut()
-            .insert("x-codex-plan-type", HeaderValue::from_static("plus"));
+            .insert(wire::PLAN_TYPE_HEADER, HeaderValue::from_static("plus"));
         let response = shape_at(response, &OpenAiResponses, now()).await;
-        assert!(response.headers().get("x-codex-promo-message").is_none());
+        assert!(response.headers().get(wire::PROMO_MESSAGE_HEADER).is_none());
     }
 
     #[tokio::test]
@@ -261,7 +261,7 @@ mod tests {
         let response = shape_at(far_response(original), &OpenAiResponses, now()).await;
         let promo = response
             .headers()
-            .get("x-codex-promo-message")
+            .get(wire::PROMO_MESSAGE_HEADER)
             .and_then(|value| value.to_str().ok())
             .expect("promo");
         assert!(promo.starts_with("held - back at 5 pm..."));

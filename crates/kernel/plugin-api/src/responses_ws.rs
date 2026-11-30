@@ -22,6 +22,8 @@ pub const RESPONSE_METADATA_EVENT: &str = "codex.response.metadata";
 pub const RATE_LIMITS_EVENT: &str = "codex.rate_limits";
 /// Prefix for client-specific account headers.
 pub const CLIENT_HEADER_PREFIX: &str = "x-codex-";
+/// Usage-limit message shown by a Responses client.
+pub const PROMO_MESSAGE_HEADER: &str = "x-codex-promo-message";
 /// Prefix for standard rate-limit headers.
 pub const RATE_LIMIT_HEADER_PREFIX: &str = "x-ratelimit-";
 /// Plan-type header.

@@ -1057,7 +1057,7 @@ async fn d303_far_quota_ends_the_socket_turn() {
     assert_eq!(frame["error"]["resets_in_seconds"], 221_106);
     assert_eq!(frame["headers"]["retry-after"], "221106");
     assert_eq!(
-        frame["headers"]["x-codex-promo-message"],
+        frame["headers"][wire::PROMO_MESSAGE_HEADER],
         "weekly quota used up"
     );
 }

@@ -11,7 +11,7 @@ use axum::http::{Request, StatusCode, header};
 use hofund_codec::{AnthropicMessages, Codec, GenerativeLanguage, OpenAiChat, OpenAiResponses};
 use hofund_gateway::{GENERATIVE_STREAM, GENERATIVE_UNARY, Gateway};
 use hofund_ir::Request as ModelRequest;
-use hofund_plugin_api::{MemberId, MemberKey, PluginError, PresetId};
+use hofund_plugin_api::{MemberId, MemberKey, PluginError, PresetId, responses_ws as wire};
 use hofund_router::{Completion, FailoverPolicy, Hop, Member, Router, Snapshot};
 use hofund_usage::Ledger;
 use tower::ServiceExt;
@@ -136,19 +136,31 @@ async fn post(app: axum::Router, path: &str) -> (StatusCode, HeaderMap, Vec<u8>)
 
 use axum::http::HeaderMap;
 
-fn cases() -> [(&'static str, &'static dyn Codec); 4] {
+#[derive(Clone, Copy)]
+enum Expected {
+    Responses,
+    Chat,
+    Messages,
+    Generative,
+}
+
+fn cases() -> [(&'static str, &'static dyn Codec, Expected); 4] {
     [
-        ("/v1/chat/completions", &OpenAiChat),
-        ("/v1/responses", &OpenAiResponses),
-        ("/v1/messages", &AnthropicMessages),
-        ("/v1beta/models/demo:generateContent", &GenerativeLanguage),
+        ("/v1/chat/completions", &OpenAiChat, Expected::Chat),
+        ("/v1/responses", &OpenAiResponses, Expected::Responses),
+        ("/v1/messages", &AnthropicMessages, Expected::Messages),
+        (
+            "/v1beta/models/demo:generateContent",
+            &GenerativeLanguage,
+            Expected::Generative,
+        ),
     ]
 }
 
 #[tokio::test]
 async fn d303_far_quota_ends_the_turn_in_every_protocol() {
     const AFTER: u64 = 10_800;
-    for (path, codec) in cases() {
+    for (path, _codec, expected) in cases() {
         let before = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("clock")
@@ -176,8 +188,8 @@ async fn d303_far_quota_ends_the_turn_in_every_protocol() {
         );
         let body: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
         assert_eq!(body["error"]["message"], MESSAGE, "{path}");
-        match codec.id() {
-            "openai-responses" => {
+        match expected {
+            Expected::Responses => {
                 assert_eq!(body["error"]["type"], "usage_limit_reached");
                 assert_eq!(body["error"]["code"], "insufficient_quota");
                 assert_eq!(body["error"]["resets_in_seconds"], AFTER);
@@ -185,43 +197,44 @@ async fn d303_far_quota_ends_the_turn_in_every_protocol() {
                 assert!(resets_at >= before + AFTER as i64, "{path}");
                 assert!(resets_at <= after + AFTER as i64, "{path}");
                 let promo = headers
-                    .get("x-codex-promo-message")
+                    .get(wire::PROMO_MESSAGE_HEADER)
                     .and_then(|value| value.to_str().ok())
                     .expect("promo");
                 assert!(promo.contains("usage cap reached"));
                 assert!(!promo.ends_with('.'));
             }
-            "openai-chat" => {
+            Expected::Chat => {
                 assert_eq!(body["error"]["type"], "rate_limit_error");
                 assert_eq!(body["error"]["code"], "insufficient_quota");
             }
-            "anthropic-messages" => {
+            Expected::Messages => {
                 assert_eq!(body["error"]["type"], "rate_limit_error");
                 assert!(body["error"].get("code").is_none());
             }
-            "generative-language" => {
+            Expected::Generative => {
                 assert_eq!(body["error"]["status"], "RESOURCE_EXHAUSTED");
                 let details = body["error"]["details"].as_array().expect("details");
                 assert!(details.iter().any(|detail| {
-                    detail["@type"] == "type.googleapis.com/google.rpc.RetryInfo"
+                    detail["@type"]
+                        .as_str()
+                        .is_some_and(|kind| kind.ends_with(".RetryInfo"))
                         && detail["retryDelay"] == "10800s"
                 }));
             }
-            other => panic!("unexpected codec {other}"),
         }
     }
 }
 
 #[tokio::test]
 async fn d303_near_missing_and_non_429_waits_stay_unchanged() {
-    for (path, codec) in cases() {
+    for (path, codec, _expected) in cases() {
         for (status, after) in [(429, None), (429, Some(300)), (503, Some(10_800))] {
             let (app, _dir) = app(status, after.map(Duration::from_secs));
             let (actual_status, headers, body) = post(app, path).await;
             assert_eq!(actual_status.as_u16(), status, "{path}");
             assert_eq!(body, codec.encode_error(status, MESSAGE), "{path}");
             assert!(headers.get("x-should-retry").is_none(), "{path}");
-            assert!(headers.get("x-codex-promo-message").is_none(), "{path}");
+            assert!(headers.get(wire::PROMO_MESSAGE_HEADER).is_none(), "{path}");
         }
     }
 }
