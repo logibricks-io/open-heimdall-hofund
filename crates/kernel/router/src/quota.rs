@@ -616,8 +616,7 @@ impl QuotaStore {
             .into_iter()
             .filter(|quota| quota.error.is_empty() && !quota.display_only)
             .filter(|quota| {
-                quota.kind != QuotaKind::Balance
-                    || !plan_allowances.contains(&served_key(quota))
+                quota.kind != QuotaKind::Balance || !plan_allowances.contains(&served_key(quota))
             })
             .filter_map(|quota| {
                 let key = quota_key(&quota);
