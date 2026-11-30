@@ -19,6 +19,7 @@ pub struct PlanQuery {
     project: String,
     plan_url: String,
     now: SystemTime,
+    sibling_keys: bool,
 }
 
 impl PlanQuery {
@@ -35,6 +36,7 @@ impl PlanQuery {
             project: String::new(),
             plan_url: String::new(),
             now: SystemTime::now(),
+            sibling_keys: false,
         }
     }
 
@@ -50,6 +52,13 @@ impl PlanQuery {
     #[must_use]
     pub fn with_session_token(mut self, token: impl Into<String>) -> Self {
         self.session_token = token.into();
+        self
+    }
+
+    /// Marks whether other enabled keys share the provider's platform session.
+    #[must_use]
+    pub const fn with_sibling_keys(mut self, sibling_keys: bool) -> Self {
+        self.sibling_keys = sibling_keys;
         self
     }
 
@@ -109,6 +118,12 @@ impl PlanQuery {
         &self.session_token
     }
 
+    /// Whether other enabled keys share the provider's platform session.
+    #[must_use]
+    pub const fn has_sibling_keys(&self) -> bool {
+        self.sibling_keys
+    }
+
     /// Optional team organization id.
     #[must_use]
     pub fn organization(&self) -> &str {
@@ -160,6 +175,8 @@ pub struct PlanWindow {
     blocking: bool,
     display: String,
     excluded_models: Vec<String>,
+    runs_out_at: Option<SystemTime>,
+    runs_out: Option<f64>,
 }
 
 impl PlanWindow {
@@ -177,6 +194,8 @@ impl PlanWindow {
             blocking: true,
             display: String::new(),
             excluded_models: Vec::new(),
+            runs_out_at: None,
+            runs_out: None,
         }
     }
 
@@ -228,6 +247,14 @@ impl PlanWindow {
     #[must_use]
     pub fn with_excluded_models(mut self, models: Vec<String>) -> Self {
         self.excluded_models = models;
+        self
+    }
+
+    /// Sets when a non-resetting portion lapses and how much is lost then.
+    #[must_use]
+    pub const fn with_runs_out(mut self, at: Option<SystemTime>, remaining: Option<f64>) -> Self {
+        self.runs_out_at = at;
+        self.runs_out = remaining;
         self
     }
 
@@ -289,6 +316,18 @@ impl PlanWindow {
     #[must_use]
     pub fn excluded_models(&self) -> &[String] {
         &self.excluded_models
+    }
+
+    /// When a non-resetting portion ends.
+    #[must_use]
+    pub const fn runs_out_at(&self) -> Option<SystemTime> {
+        self.runs_out_at
+    }
+
+    /// How much is lost at [`Self::runs_out_at`].
+    #[must_use]
+    pub const fn runs_out(&self) -> Option<f64> {
+        self.runs_out
     }
 }
 

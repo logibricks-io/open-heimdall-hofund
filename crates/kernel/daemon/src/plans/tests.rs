@@ -343,3 +343,29 @@ fn p17_a_possible_plan_shows_a_failed_read_only_after_a_proven_one() {
     assert_eq!(cards.len(), 1);
     assert!(!cards[0].error.is_empty());
 }
+
+#[test]
+fn d308_plan_run_out_reaches_the_card_and_routing_allowance() {
+    let dir = tempfile::tempdir().expect("dir");
+    let quotas = QuotaStore::new(dir.path());
+    let now = UNIX_EPOCH + Duration::from_secs(1_900_000_000);
+    let runs_out_at = now + Duration::from_secs(3600);
+    record(
+        &quotas,
+        plan_job(PlanSupport::Certain),
+        Ok(vec![PlanCard::new("plan").with_windows(vec![
+            PlanWindow::new("Credits", 25.0)
+                .with_count(250.0, 1000.0, "credits")
+                .with_runs_out(Some(runs_out_at), Some(300.0)),
+        ])]),
+    );
+    let cards = quotas.report(&["plans".to_owned()]);
+    assert_eq!(
+        cards[0].windows[0].runs_out_at,
+        Some(hofund_router::quota::quota_time(runs_out_at))
+    );
+    assert_eq!(cards[0].windows[0].runs_out, 300.0);
+    let allowances = quotas.allowances(now);
+    assert_eq!(allowances[0].windows[0].runs_out_at, Some(runs_out_at));
+    assert_eq!(allowances[0].windows[0].runs_out, 300.0);
+}

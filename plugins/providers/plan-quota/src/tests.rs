@@ -515,6 +515,366 @@ fn p7_step_fun_reads_windows_term_and_renews_an_expiring_session() {
     });
 }
 
+fn d308_usage(plan: &str, remaining: &str) -> Value {
+    json!({
+        "schema_version": 1,
+        "observed_at_ms": 1_767_196_800_000_i64,
+        "scope": "personal_account",
+        "account": {"id": "123456789012345678"},
+        "plan": {
+            "state": "known",
+            "family": "token",
+            "name": plan,
+            "subscription": {"id": "123456", "expires_at_ms": 1_769_875_200_000_i64}
+        },
+        "quota": {
+            "state": "known",
+            "allowed": true,
+            "reason": null,
+            "windows": [],
+            "credit_buckets": [{
+                "type": "subscription",
+                "total": "1600000000",
+                "remaining": remaining,
+                "used_percent": 38.5625,
+                "resets_at_ms": null,
+                "expires_at_ms": 1_769_875_200_000_i64
+            }]
+        }
+    })
+}
+
+#[test]
+fn d308_step_plan_keys_read_their_own_usage_without_sessions() {
+    hofund_kit_upstream::block_on(async {
+        let server = MockServer::start().await;
+        for (key, plan, remaining) in [
+            ("key-main", "Plan-A", "1440000000"),
+            ("key-second", "Plan-B", "400000000"),
+        ] {
+            Mock::given(method("GET"))
+                .and(path("/step_plan/v1/usage"))
+                .and(header("authorization", format!("Bearer {key}")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(d308_usage(plan, remaining)))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let (_root, host) = host();
+        let reader = Reader::default();
+        for (key, plan, used) in [("key-main", "Plan-A", 10.0), ("key-second", "Plan-B", 75.0)] {
+            let query = PlanQuery::new(vec![format!("{}/step_plan/v1", server.uri())], key)
+                .with_now(UNIX_EPOCH + Duration::from_secs(1_767_196_800));
+            let cards = read_source(
+                &reader,
+                &query,
+                &host,
+                Source::StepFun {
+                    platform: server.uri(),
+                    app: "20700".to_owned(),
+                },
+            )
+            .await
+            .expect("key-only Step Plan");
+            assert_eq!(cards.len(), 1);
+            assert_eq!(cards[0].plan(), plan);
+            assert_eq!(cards[0].renew(), "");
+            assert_eq!(
+                cards[0].until(),
+                Some(UNIX_EPOCH + Duration::from_secs(1_769_875_200))
+            );
+            let window = &cards[0].windows()[0];
+            assert_eq!(window.name(), "Credits");
+            assert_eq!(window.used(), used);
+            assert_eq!(window.amount(), 1_600_000_000.0 * used / 100.0);
+            assert_eq!(window.limit(), 1_600_000_000.0);
+            assert_eq!(window.unit(), "credits");
+            assert_eq!(window.resets_at(), None);
+        }
+    });
+}
+
+#[test]
+fn d308_step_plan_disallowed_spends_windows_and_no_plan_is_not_a_refusal() {
+    hofund_kit_upstream::block_on(async {
+        let server = MockServer::start().await;
+        let mut disallowed = d308_usage("Plan-A", "1440000000");
+        disallowed["quota"]["allowed"] = Value::Bool(false);
+        disallowed["quota"]["windows"] = json!([{
+            "type": "five_hour",
+            "used_percent": 40,
+            "resets_at_ms": 1_767_200_000_000_i64
+        }]);
+        Mock::given(method("GET"))
+            .and(path("/step_plan/v1/usage"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(disallowed))
+            .mount(&server)
+            .await;
+        let (_root, host) = host();
+        let reader = Reader::default();
+        let query = PlanQuery::new(vec![format!("{}/step_plan/v1", server.uri())], "key-main");
+        let source = Source::StepFun {
+            platform: server.uri(),
+            app: "20700".to_owned(),
+        };
+        let cards = read_source(&reader, &query, &host, source.clone())
+            .await
+            .expect("disallowed plan");
+        assert_eq!(cards[0].windows().len(), 2);
+        assert_eq!(cards[0].windows()[0].name(), "5 hours");
+        assert_eq!(
+            cards[0].windows()[0].span(),
+            Some(Duration::from_secs(5 * 3600))
+        );
+        assert!(
+            cards[0]
+                .windows()
+                .iter()
+                .all(|window| window.used() == 100.0)
+        );
+
+        let empty_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/step_plan/v1/usage"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "plan": {"family": "none", "name": null, "subscription": null},
+                "quota": {
+                    "allowed": false,
+                    "credit_buckets": [],
+                    "reason": "no_active_subscription",
+                    "windows": []
+                }
+            })))
+            .mount(&empty_server)
+            .await;
+        let query = PlanQuery::new(
+            vec![format!("{}/step_plan/v1", empty_server.uri())],
+            "key-without-plan",
+        );
+        let source = Source::StepFun {
+            platform: empty_server.uri(),
+            app: "20700".to_owned(),
+        };
+        let cards = read_source(&reader, &query, &host, source.clone())
+            .await
+            .expect("no active plan is a reading, not a refused key");
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].error(), "this StepFun account has no Step Plan");
+        assert!(cards[0].windows().is_empty());
+        let cards = read_source(&reader, &query.with_sibling_keys(true), &host, source)
+            .await
+            .expect("one key of several with no plan");
+        assert!(cards.is_empty());
+    });
+}
+
+#[test]
+fn d308_step_plan_combines_refill_credits_and_tracks_their_expiry() {
+    hofund_kit_upstream::block_on(async {
+        let server = MockServer::start().await;
+        let mut usage = d308_usage("Plan-A", "983000000");
+        usage["quota"]["credit_buckets"][0]["resets_at_ms"] = Value::from(1_769_875_200_000_i64);
+        usage["quota"]["credit_buckets"]
+            .as_array_mut()
+            .expect("buckets")
+            .push(json!({
+                "type": "booster",
+                "total": "400000000",
+                "remaining": "400000000",
+                "used_percent": 0,
+                "resets_at_ms": null,
+                "expires_at_ms": 1_768_000_000_000_i64
+            }));
+        Mock::given(method("GET"))
+            .and(path("/step_plan/v1/usage"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(usage))
+            .mount(&server)
+            .await;
+        let (_root, host) = host();
+        let query = PlanQuery::new(vec![format!("{}/step_plan/v1", server.uri())], "key-main");
+        let cards = read_source(
+            &Reader::default(),
+            &query,
+            &host,
+            Source::StepFun {
+                platform: server.uri(),
+                app: "20700".to_owned(),
+            },
+        )
+        .await
+        .expect("plan with refill credits");
+        let window = &cards[0].windows()[0];
+        assert_eq!(window.amount(), 617_000_000.0);
+        assert_eq!(window.limit(), 2_000_000_000.0);
+        assert_eq!(
+            window.resets_at(),
+            Some(UNIX_EPOCH + Duration::from_secs(1_769_875_200))
+        );
+        assert_eq!(
+            window.runs_out_at(),
+            Some(UNIX_EPOCH + Duration::from_secs(1_768_000_000))
+        );
+        assert_eq!(window.runs_out(), Some(400_000_000.0));
+    });
+}
+
+#[test]
+fn d308_step_plan_key_refusal_and_missing_query_explain_the_remedy() {
+    hofund_kit_upstream::block_on(async {
+        let (_root, host) = host();
+        for (status, body, expected) in [
+            (
+                401,
+                json!({"error": {"message": "Incorrect API key provided", "type": "invalid_api_key"}}),
+                "paste a current one",
+            ),
+            (404, json!({"error": {"message": "not found"}}), "sign in"),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/step_plan/v1/usage"))
+                .respond_with(ResponseTemplate::new(status).set_body_json(body))
+                .mount(&server)
+                .await;
+            let query = PlanQuery::new(
+                vec![format!("{}/step_plan/v1", server.uri())],
+                "refused-key",
+            );
+            let error = read_source(
+                &Reader::default(),
+                &query,
+                &host,
+                Source::StepFun {
+                    platform: server.uri(),
+                    app: "20700".to_owned(),
+                },
+            )
+            .await
+            .expect_err("unreadable key");
+            assert!(error.to_string().contains(expected), "{error}");
+            if status == 401 {
+                assert!(error.to_string().contains("Incorrect API key provided"));
+                assert_eq!(error.kind(), hofund_plugin_api::PluginErrorKind::Auth);
+            } else {
+                assert_eq!(error.status(), Some(status));
+            }
+        }
+    });
+}
+
+#[test]
+fn d308_step_plan_session_fallback_never_crosses_key_accounts() {
+    hofund_kit_upstream::block_on(async {
+        let server = MockServer::start().await;
+        let mode = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let responding = std::sync::Arc::clone(&mode);
+        Mock::given(method("GET"))
+            .and(path("/step_plan/v1/usage"))
+            .respond_with(move |_: &hofund_kit_upstream::wiremock::Request| {
+                match responding.load(std::sync::atomic::Ordering::SeqCst) {
+                    0 => ResponseTemplate::new(404)
+                        .set_body_json(json!({"error": {"message": "not found"}})),
+                    1 => {
+                        let mut usage = d308_usage("Plan-A", "1440000000");
+                        usage["quota"]["windows"] = json!([{"kind": "rpm", "limit": 30}]);
+                        ResponseTemplate::new(200).set_body_json(usage)
+                    }
+                    _ => {
+                        ResponseTemplate::new(200).set_body_json(d308_usage("Plan-A", "1440000000"))
+                    }
+                }
+            })
+            .mount(&server)
+            .await;
+        let account = "4161";
+        let access =
+            jwt(json!({"activated": true, "oasis_id": account, "exp": 1_793_548_815 + 3600}));
+        let refresh = jwt(
+            json!({"device_id": "web-1", "oasis_id": account, "exp": 1_793_548_815 + 2_592_000}),
+        );
+        let session = format!("{access}...{refresh}");
+        Mock::given(method("POST"))
+            .and(path(
+                "/api/step.openapi.devcenter.Dashboard/QueryStepPlanRateLimit",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "five_hour_usage_left_rate": 0.6,
+                "five_hour_usage_reset_time": "1793548815"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(
+                "/api/step.openapi.devcenter.Dashboard/GetStepPlanStatus",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                json!({"subscription": {"name": "Session-Plan", "expired_at": "1793000000"}}),
+            ))
+            .mount(&server)
+            .await;
+        let (_root, host) = host();
+        let reader = Reader::default();
+        let query = PlanQuery::new(vec![format!("{}/step_plan/v1", server.uri())], "key-main")
+            .with_now(UNIX_EPOCH + Duration::from_secs(1_793_548_815))
+            .with_session_token(session);
+        let source = Source::StepFun {
+            platform: server.uri(),
+            app: "20700".to_owned(),
+        };
+        for expected in ["Session-Plan", "Session-Plan"] {
+            let cards = read_source(&reader, &query, &host, source.clone())
+                .await
+                .expect("session fallback");
+            assert_eq!(cards[0].plan(), expected);
+            mode.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        let cards = read_source(&reader, &query, &host, source.clone())
+            .await
+            .expect("complete key reading");
+        assert_eq!(cards[0].plan(), "Plan-A");
+        assert_eq!(cards[0].windows().len(), 1);
+
+        mode.store(0, std::sync::atomic::Ordering::SeqCst);
+        let error = read_source(
+            &reader,
+            &query.clone().with_sibling_keys(true),
+            &host,
+            source.clone(),
+        )
+        .await
+        .expect_err("another key cannot use the session account");
+        assert_eq!(error.status(), Some(404));
+        assert_eq!(
+            error.to_string(),
+            "StepFun didn't tell this key its Step Plan"
+        );
+
+        mode.store(2, std::sync::atomic::Ordering::SeqCst);
+        let before = server
+            .received_requests()
+            .await
+            .expect("requests")
+            .iter()
+            .filter(|request| request.url.path() == "/step_plan/v1/usage")
+            .count();
+        let payg = PlanQuery::new(vec![format!("{}/v1", server.uri())], "key-main")
+            .with_now(query.now())
+            .with_session_token(query.session_token());
+        let cards = read_source(&reader, &payg, &host, source)
+            .await
+            .expect("pay-as-you-go session reading");
+        assert_eq!(cards[0].plan(), "Session-Plan");
+        let after = server
+            .received_requests()
+            .await
+            .expect("requests")
+            .iter()
+            .filter(|request| request.url.path() == "/step_plan/v1/usage")
+            .count();
+        assert_eq!(after, before);
+    });
+}
+
 #[test]
 fn p8_volcengine_signs_and_reads_coding_and_agent_windows() {
     hofund_kit_upstream::block_on(async {

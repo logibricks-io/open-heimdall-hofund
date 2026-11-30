@@ -498,6 +498,8 @@ fn window_info(window: &PlanWindow) -> WindowInfo {
             amount: window.amount(),
             limit: window.limit(),
             unit: window.unit().to_owned(),
+            runs_out_at: window.runs_out_at().map(hofund_router::quota::quota_time),
+            runs_out: window.runs_out().unwrap_or(0.0),
             ..QuotaSpan::default()
         },
         blocking: window.blocking(),

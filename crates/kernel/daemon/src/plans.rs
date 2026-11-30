@@ -172,6 +172,7 @@ fn job(
     query = query
         .with_access_key(access_id, access_secret)
         .with_session_token(option(provider, "session_token")?)
+        .with_sibling_keys(several)
         .with_plan_url(option(provider, "plan_quota_url")?)
         .with_team(
             option(provider, "organization")?,
@@ -312,6 +313,8 @@ fn window_info(window: &hofund_plugin_api::PlanWindow) -> WindowInfo {
             amount: window.amount(),
             limit: window.limit(),
             unit: window.unit().to_owned(),
+            runs_out_at: window.runs_out_at().map(hofund_router::quota::quota_time),
+            runs_out: window.runs_out().unwrap_or(0.0),
             ..QuotaSpan::default()
         },
         blocking: window.blocking(),
