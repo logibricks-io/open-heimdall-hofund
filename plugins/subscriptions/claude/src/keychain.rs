@@ -188,7 +188,7 @@ pub(crate) async fn read_sign_in_result(
         account: account.clone(),
     };
     let mine = read_keychain_item(host, dir, &service, &account, ctx).await?;
-    if matches!(mine, Some(KeychainItem::Present)) {
+    if matches!(mine, Some(KeychainItem::Present { .. })) {
         return Ok(None);
     }
     let hex_under_account = match mine {
@@ -246,7 +246,8 @@ pub(crate) async fn read_config_dir_sign_in(
             credentials,
             CredentialLocation::Keychain { service, account },
         )),
-        Some(KeychainItem::Present) => Ok(ConfigDirSignIn::Empty),
+        Some(KeychainItem::Present { cleared: true }) => Ok(ConfigDirSignIn::Empty),
+        Some(KeychainItem::Present { cleared: false }) => Ok(ConfigDirSignIn::Absent),
         None => Ok(read_config_dir_file(dir)),
     }
 }
@@ -261,23 +262,36 @@ fn read_config_dir_file(dir: &Path) -> ConfigDirSignIn {
             CredentialLocation::File(dir.join(CREDENTIALS_FILE)),
         );
     }
-    if credentials_object(&text) {
+    if credentials_cleared(&text) {
         return ConfigDirSignIn::Empty;
     }
     ConfigDirSignIn::Absent
 }
 
-fn credentials_object(text: &str) -> bool {
-    matches!(
-        hofund_plugin_sdk::json::from_str::<Value>(text),
-        Ok(Value::Object(root)) if root.get("claudeAiOauth").is_some()
-    )
+fn credentials_cleared(text: &str) -> bool {
+    let Ok(Value::Object(root)) = hofund_plugin_sdk::json::from_str::<Value>(text) else {
+        return false;
+    };
+    let Some(oauth) = root.get("claudeAiOauth").and_then(Value::as_object) else {
+        return false;
+    };
+    let refresh_empty = matches!(
+        oauth.get("refreshToken"),
+        Some(Value::String(token)) if token.is_empty()
+    );
+    let access_empty = !matches!(
+        oauth.get("accessToken"),
+        Some(Value::String(token)) if !token.is_empty()
+    );
+    refresh_empty && access_empty
 }
 
 enum KeychainItem {
     Active(Credentials, bool),
-    /// An item is present but holds no usable access token (Claude Code reads it as signed out).
-    Present,
+    /// A parsed item with no usable access token. Only the exact cleared shape lapses.
+    Present {
+        cleared: bool,
+    },
 }
 
 fn read_file_only(dir: &Path) -> Option<(Credentials, CredentialLocation)> {
@@ -390,8 +404,9 @@ async fn read_keychain_item(
     if let Some(credentials) = creds::parse_credentials(&text) {
         return Ok(Some(KeychainItem::Active(credentials, was_hex)));
     }
-    if credentials_object(&text) {
-        return Ok(Some(KeychainItem::Present));
+    if let Ok(Value::Object(_)) = hofund_plugin_sdk::json::from_str::<Value>(&text) {
+        let cleared = credentials_cleared(&text);
+        return Ok(Some(KeychainItem::Present { cleared }));
     }
     keychain_read_failed(ctx)
 }
@@ -987,5 +1002,102 @@ mod tests {
         assert!(blob.flag(creds::LAPSED));
         assert_eq!(blob.text(creds::CREDENTIALS), Some(D309_STORED));
         assert_eq!(host.process().piped_spawns().len(), 1);
+    }
+
+    const D309_REFRESH_ONLY: &str =
+        r#"{"claudeAiOauth":{"accessToken":"","refreshToken":"still-refresh"}}"#;
+
+    fn d309_status_script() -> PipedScript {
+        PipedScript::new().exits(|spawn| {
+            let dir = PathBuf::from(spawn.env_var(cli::CONFIG_DIR_VAR).expect("config dir"));
+            assert!(
+                std::fs::read_to_string(dir.join(CREDENTIALS_FILE))
+                    .is_ok_and(|text| text == D309_STORED),
+                "the saved sign-in was not materialized"
+            );
+            vec![]
+        })
+    }
+
+    fn d309_assert_saved_sign_in_run(
+        host: &TestHost,
+        id: &AccountId,
+        dir: &Path,
+        error: PluginError,
+    ) {
+        assert_ne!(error.message(), creds::LAPSED_REASON);
+        let secret = block_on(host.context().accounts().secret(id))
+            .expect("read account")
+            .expect("saved account");
+        let blob = SecretObject::parse(&secret).expect("saved blob");
+        assert!(!blob.flag(creds::LAPSED));
+        assert_eq!(blob.text(creds::CREDENTIALS), Some(D309_STORED));
+        assert!(!dir.join(CREDENTIALS_FILE).exists());
+        let spawns = host.process().piped_spawns();
+        assert_eq!(spawns.len(), 3);
+        assert_eq!(spawns[1].arg_strings(), ["auth", "status", "--json"]);
+    }
+
+    #[test]
+    fn d309_refresh_with_refresh_only_keychain_runs_without_lapse() {
+        let _guard = keychain_test_lock();
+        set_test_force_keychain(true);
+        let dir = tempfile::tempdir().expect("dir");
+        let host = host(&dir);
+        let (id, account_dir) = d309_account(&host);
+        host.process()
+            .script_piped(security_script(D309_REFRESH_ONLY));
+        host.process().script_piped(d309_status_script());
+        host.process()
+            .script_piped(security_script(D309_REFRESH_ONLY));
+        let error = block_on(crate::account::refresh(
+            host.context(),
+            Some(&d309_program()),
+            &id,
+        ))
+        .expect_err("status has no JSON result");
+        d309_assert_saved_sign_in_run(&host, &id, &account_dir, error);
+        set_test_force_keychain(false);
+    }
+
+    #[test]
+    fn d309_refresh_with_refresh_only_file_runs_without_lapse() {
+        let _guard = keychain_test_lock();
+        set_test_force_keychain(true);
+        let dir = tempfile::tempdir().expect("dir");
+        let host = host(&dir);
+        let (id, account_dir) = d309_account(&host);
+        d309_file(&account_dir, D309_REFRESH_ONLY);
+        host.process().script_piped(d309_security_failure(44));
+        host.process().script_piped(d309_status_script());
+        host.process().script_piped(d309_security_failure(44));
+        let error = block_on(crate::account::refresh(
+            host.context(),
+            Some(&d309_program()),
+            &id,
+        ))
+        .expect_err("status has no JSON result");
+        d309_assert_saved_sign_in_run(&host, &id, &account_dir, error);
+        set_test_force_keychain(false);
+    }
+
+    #[test]
+    fn d309_refresh_with_other_json_keychain_runs_without_lapse() {
+        let _guard = keychain_test_lock();
+        set_test_force_keychain(true);
+        let dir = tempfile::tempdir().expect("dir");
+        let host = host(&dir);
+        let (id, account_dir) = d309_account(&host);
+        host.process().script_piped(security_script(r#"{"foo":1}"#));
+        host.process().script_piped(d309_status_script());
+        host.process().script_piped(security_script(r#"{"foo":1}"#));
+        let error = block_on(crate::account::refresh(
+            host.context(),
+            Some(&d309_program()),
+            &id,
+        ))
+        .expect_err("status has no JSON result");
+        d309_assert_saved_sign_in_run(&host, &id, &account_dir, error);
+        set_test_force_keychain(false);
     }
 }
