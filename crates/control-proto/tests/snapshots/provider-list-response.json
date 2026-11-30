@@ -8,6 +8,8 @@
       "ready": true,
       "enabled": false,
       "listed": false,
+      "stream_off": false,
+      "takes_stream_off": false,
       "model_count": 2
     }
   ]
