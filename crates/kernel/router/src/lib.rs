@@ -1120,6 +1120,7 @@ impl Router {
             region_reask: Vec::new(),
             last_model: None,
             outgrown: Vec::new(),
+            image_size_limited: Vec::new(),
             needs_room: None,
             missing_detail: self.models().join(", "),
             wait_hook: wait_hook.clone(),
@@ -2145,6 +2146,8 @@ struct DispatchState {
     region_reask: Vec<usize>,
     last_model: Option<String>,
     outgrown: Vec<(String, String)>,
+    /// Provider scope and sent model left out by an image-size refusal.
+    image_size_limited: Vec<(String, String)>,
     needs_room: Option<u64>,
     /// `fit` members whose known window cannot hold the estimate. Asked only
     /// as a last resort, after every member that may hold it is out of quota
@@ -2457,6 +2460,7 @@ impl DispatchState {
                 .outgrown
                 .iter()
                 .any(|(route, model)| route == hop.member.route_id() && *model == sent)
+                || self.image_size_limited_for(hop, &sent)
             {
                 continue;
             }
@@ -2484,6 +2488,12 @@ impl DispatchState {
     /// The id [`apply_wire`] will send for this request's effort.
     fn sent_for(&self, hop: &Hop) -> String {
         sent_model(hop, &self.resolved.bare, self.request.params.effort)
+    }
+
+    fn image_size_limited_for(&self, hop: &Hop, model: &str) -> bool {
+        self.image_size_limited
+            .iter()
+            .any(|(provider, limited)| provider == hop.member.scope_provider() && limited == model)
     }
 
     fn region_closed_for(&self, hop: &Hop) -> bool {
@@ -2791,6 +2801,7 @@ impl DispatchState {
                 }
             }
             let plugin_id = hop.member.plugin_id();
+            let image_size_limited = self.image_size_limited_for(&hop, &upstream_model);
             if self.refused_providers.contains(hop.member.route_id())
                 || self.api_refused_for(&hop)
                 || (!plugin_id.is_empty() && self.skipped_plugins.contains(plugin_id))
@@ -2798,6 +2809,7 @@ impl DispatchState {
                 || self.outgrown.iter().any(|(route, model)| {
                     route == hop.member.route_id() && *model == upstream_model
                 })
+                || image_size_limited
                 || self.needs_room.is_some_and(|tokens| {
                     hop.context_window
                         .is_some_and(|window| window > 0 && tokens >= window)
@@ -2829,6 +2841,14 @@ impl DispatchState {
                         SkipReason::Failure {
                             status: self.region_closed_status(&hop),
                             message: "regional model refusal".to_owned(),
+                        },
+                    );
+                } else if image_size_limited {
+                    self.note_skip(
+                        index as u32,
+                        SkipReason::Failure {
+                            status: None,
+                            message: "image size exceeds this member's limit".to_owned(),
                         },
                     );
                 } else if self.needs_room.is_some_and(|tokens| {
@@ -3100,7 +3120,8 @@ impl DispatchState {
                             }
                         }
                     }
-                    if decision::outgrown(&error) || decision::image_size_limit_refused(&error) {
+                    let image_size_refused = decision::image_size_limit_refused(&error);
+                    if decision::outgrown(&error) || image_size_refused {
                         // As long on every account of this model; another
                         // member not known to be too small may hold it. An
                         // image-size cap says nothing about the context room.
@@ -3116,7 +3137,23 @@ impl DispatchState {
                                 self.input_tokens,
                             );
                         }
-                        self.outgrown.push((upstream_id.clone(), upstream_model));
+                        if image_size_refused {
+                            self.image_size_limited.push((
+                                hop.member.scope_provider().to_owned(),
+                                upstream_model.clone(),
+                            ));
+                            self.note_try(
+                                index,
+                                &hop,
+                                &upstream_model,
+                                true,
+                                try_status(&error),
+                                fail_text(&error),
+                            );
+                        } else {
+                            self.outgrown
+                                .push((upstream_id.clone(), upstream_model.clone()));
+                        }
                         *ending = Ending::Other;
                         self.note_other_if_another_follows(asking, index, &error);
                         self.last = Some((upstream_id, error));
@@ -3325,6 +3362,7 @@ impl DispatchState {
                 .outgrown
                 .iter()
                 .any(|(known_route, known_model)| known_route == &route && known_model == model)
+            || self.image_size_limited_for(&self.resolved.hops[index], model)
             || self
                 .needs_room
                 .is_some_and(|tokens| window.is_some_and(|window| window > 0 && tokens >= window))
@@ -3515,6 +3553,7 @@ impl DispatchState {
                 .outgrown
                 .iter()
                 .any(|(route, model)| route == hop.member.route_id() && model == &upstream_model)
+            || self.image_size_limited_for(hop, &upstream_model)
             || self.needs_room.is_some_and(|tokens| {
                 hop.context_window
                     .is_some_and(|window| window > 0 && tokens >= window)
