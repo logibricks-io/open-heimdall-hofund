@@ -52,7 +52,7 @@ pub struct WindowInfo {
     pub blocking: bool,
     /// Whether this display window is excluded from routing.
     #[serde(default)]
-    pub aside: bool,
+    pub aside: Option<()>,
     /// Whether this window is a remaining trial or bonus rather than bought credit.
     #[serde(default)]
     pub trial_credits: bool,
@@ -83,7 +83,7 @@ impl WindowInfo {
         Self {
             span,
             blocking: true,
-            aside: false,
+            aside: None,
             trial_credits: false,
             scope_model: None,
             models: Vec::new(),
@@ -174,7 +174,7 @@ impl WindowInfo {
         Self {
             span,
             blocking: window.blocking(),
-            aside: window.aside(),
+            aside: window.aside().then_some(()),
             trial_credits: window.trial_credits(),
             scope_model: window.scope_model().map(str::to_owned),
             models: window.models().to_vec(),
@@ -619,7 +619,7 @@ impl QuotaStore {
                 let windows = record
                     .windows
                     .iter()
-                    .filter(|info| !info.aside)
+                    .filter(|info| info.aside.is_none())
                     .map(|info| {
                         let reset = info.reset(now);
                         let expired = reset.is_some_and(|at| at <= now);
@@ -3067,12 +3067,12 @@ mod tests {
         let span = Duration::from_secs(31 * 24 * H);
         let mut plan = info("Credits", 100.0, Some(reset)).with_window_span(span);
         plan.blocking = false;
-        plan.aside = true;
+        plan.aside = Some(());
         plan.span.amount = 500.0;
         plan.span.limit = 500.0;
         let mut extra = info("Extra credits", 100.0 * 1052.83 / 3100.0, None);
         extra.blocking = false;
-        extra.aside = true;
+        extra.aside = Some(());
         extra.span.amount = 1052.83;
         extra.span.limit = 3100.0;
         extra.span.runs_out_at = Some(quota_time(runs_out));

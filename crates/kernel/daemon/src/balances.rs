@@ -501,6 +501,7 @@ fn window_info(window: &PlanWindow) -> WindowInfo {
             ..QuotaSpan::default()
         },
         blocking: window.blocking(),
+        aside: None,
         trial_credits: false,
         scope_model: None,
         models: Vec::new(),
@@ -535,6 +536,7 @@ fn wallet_info(wallet: &BalanceWallet) -> WindowInfo {
     WindowInfo {
         span,
         blocking: true,
+        aside: None,
         trial_credits: false,
         scope_model: None,
         models: Vec::new(),
