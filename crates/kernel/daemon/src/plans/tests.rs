@@ -225,11 +225,8 @@ async fn p13_many_plan_keys_read_eight_at_a_time() {
     );
 }
 
-const fn d308_region(
-    id: &'static str,
-    root: &'static str,
-) -> hofund_plugin_registry::CompiledRegion {
-    hofund_plugin_registry::CompiledRegion {
+const fn d308_region(id: &'static str, root: &'static str) -> crate::registry::CompiledRegion {
+    crate::registry::CompiledRegion {
         id,
         name: id,
         chat: root,
@@ -248,44 +245,43 @@ const fn d308_region(
     }
 }
 
-static D308_REGIONS: &[hofund_plugin_registry::CompiledRegion] = &[
+static D308_REGIONS: &[crate::registry::CompiledRegion] = &[
     d308_region("metered", "https://metered.example.test/v1"),
     d308_region("limited", "https://limited.example.test/v1"),
 ];
-static D308_PRESET: hofund_plugin_registry::CompiledPreset =
-    hofund_plugin_registry::CompiledPreset {
-        id: "mixed",
-        plugin: "test",
-        name: "Mixed",
-        kind: "relay",
-        short: "",
-        note: "",
-        catalog: "",
-        website: "",
-        keys_url: "",
-        site_host: "",
-        key_hint: "",
-        no_key: false,
-        no_list: false,
-        options_base: false,
-        hosts: false,
-        only: "",
-        models: &[],
-        header_hints: &[],
-        endpoint: "",
-        endpoint_hint: "",
-        endpoint_needed: "",
-        region_label: "",
-        decide: "",
-        chat: "",
-        responses: "",
-        anthropic: "",
-        generative: "",
-        realtime: "",
-        config: &[],
-        regions: D308_REGIONS,
-        zero_price_free: false,
-    };
+static D308_PRESET: crate::CompiledPreset = crate::CompiledPreset {
+    id: "mixed",
+    plugin: "test",
+    name: "Mixed",
+    kind: "relay",
+    short: "",
+    note: "",
+    catalog: "",
+    website: "",
+    keys_url: "",
+    site_host: "",
+    key_hint: "",
+    no_key: false,
+    no_list: false,
+    options_base: false,
+    hosts: false,
+    only: "",
+    models: &[],
+    header_hints: &[],
+    endpoint: "",
+    endpoint_hint: "",
+    endpoint_needed: "",
+    region_label: "",
+    decide: "",
+    chat: "",
+    responses: "",
+    anthropic: "",
+    generative: "",
+    realtime: "",
+    config: &[],
+    regions: D308_REGIONS,
+    zero_price_free: false,
+};
 
 struct D308Registry;
 
@@ -309,10 +305,7 @@ impl crate::DaemonRegistry for D308Registry {
     fn find_preset(
         &self,
         id: &str,
-    ) -> Option<(
-        &'static hofund_plugin_registry::CompiledPreset,
-        Option<&'static str>,
-    )> {
+    ) -> Option<(&'static crate::CompiledPreset, Option<&'static str>)> {
         (id == "mixed").then_some((&D308_PRESET, Some("metered")))
     }
 
