@@ -437,7 +437,10 @@ mod tests {
         for wording in [
             "The requested item was not found.".to_owned(),
             format!("The {resource} {} resource was not found.", d307_service()),
-            format!("Access to the {resource} {} resource is denied.", d307_service()),
+            format!(
+                "Access to the {resource} {} resource is denied.",
+                d307_service()
+            ),
             d307_other_resource("Another"),
         ] {
             assert!(!foreign_reasoning(&wording), "{wording}");
@@ -458,8 +461,8 @@ mod tests {
             ]}))
             .expect("original");
             let state = SealedState::default();
-            let conversation = Conversation::new(format!("demo|{turn}"), 2, false)
-                .with_body(original.clone());
+            let conversation =
+                Conversation::new(format!("demo|{turn}"), 2, false).with_body(original.clone());
             let hook = SealedHook::new(state.clone(), &conversation, None);
             let refusal = serde_json::to_vec(&serde_json::json!({
                 "error": {"message": d307_other_resource(&resource), "type": "invalid_request_error"}
@@ -499,8 +502,8 @@ mod tests {
                 inbound_protocol: "responses".to_owned(),
             };
             assert!(hook.prepare(&other, &later).is_none());
-            let other_conversation = Conversation::new("demo|other", 2, false)
-                .with_body(later.clone());
+            let other_conversation =
+                Conversation::new("demo|other", 2, false).with_body(later.clone());
             let other_hook = SealedHook::new(state, &other_conversation, None);
             assert!(other_hook.prepare(&attempt(), &later).is_none());
         }
