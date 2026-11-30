@@ -2362,6 +2362,7 @@ dependencies = [
  "hofund-router",
  "hofund-secrets",
  "hofund-usage",
+ "httpdate",
  "hyper",
  "hyper-util",
  "metrics",

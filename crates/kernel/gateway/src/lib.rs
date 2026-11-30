@@ -10,6 +10,7 @@ mod allow;
 mod bridge_effort;
 pub mod control;
 mod endpoints;
+mod far_reset;
 mod issue_keys;
 mod limits;
 mod me;
@@ -1234,7 +1235,7 @@ fn request_routes(app: &Arc<Inner>) -> readonly::RouteSet {
 
 /// `/health`, the model lists and every codec route. Surfaces are not here,
 /// so the in-process gateway a surface calls cannot reach another surface.
-fn codec_routes(inner: &Inner) -> readonly::RouteSet {
+fn codec_routes(inner: &Arc<Inner>) -> readonly::RouteSet {
     let mut routes = readonly::RouteSet::new()
         .route(&["GET"], "/health", get(health))
         .route(&["GET"], "/v1/models", get(models))
@@ -1277,7 +1278,13 @@ fn codec_routes(inner: &Inner) -> readonly::RouteSet {
             .route(&["GET"], GENERATIVE_LIST, get(generative_models));
     }
     routes.patterns.push("*".to_owned());
-    routes.router = routes.router.fallback(not_found);
+    routes.router = routes
+        .router
+        .fallback(not_found)
+        .layer(axum::middleware::from_fn_with_state(
+            Arc::clone(inner),
+            far_reset::guard,
+        ));
     routes
 }
 

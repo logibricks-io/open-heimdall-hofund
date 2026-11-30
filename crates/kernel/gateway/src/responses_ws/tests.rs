@@ -33,6 +33,7 @@ use super::*;
 #[derive(Clone, Default)]
 struct Reply {
     fail: Option<u16>,
+    retry_after: Option<Duration>,
     chunks: Vec<Vec<u8>>,
     delay: Duration,
     pending: bool,
@@ -53,6 +54,13 @@ impl Reply {
         Self {
             chunks,
             ..Self::default()
+        }
+    }
+
+    fn far_quota() -> Self {
+        Self {
+            retry_after: Some(Duration::from_secs(221_106)),
+            ..Self::failure(429)
         }
     }
 
@@ -202,10 +210,15 @@ impl Member for Fake {
                 Reply::stream(&format!("resp_up{number}"), &format!("answer {number}"))
             });
         if let Some(status) = reply.fail {
-            return Err(PluginError::status_error(
-                status,
-                "upstream refused the turn",
-            ));
+            let error = if reply.retry_after.is_some() {
+                PluginError::quota_status(status, "weekly quota used up")
+            } else {
+                PluginError::status_error(status, "upstream refused the turn")
+            };
+            return Err(match reply.retry_after {
+                Some(after) => error.with_retry_after(after),
+                None => error,
+            });
         }
         let guard = (!reply.delay.is_zero())
             .then(|| ActiveGuard::new(Arc::clone(&self.active), Arc::clone(&self.maximum)));
@@ -1022,6 +1035,31 @@ async fn b9_http_errors_keep_shape_headers_and_bound_the_body() {
     assert_eq!(refused.last().expect("error")["type"], "error");
     let next = client.turn(&create(None, json!([user("next")]))).await;
     assert_eq!(next.last().expect("terminal")["type"], "response.completed");
+}
+
+#[tokio::test]
+async fn d303_far_quota_ends_the_socket_turn() {
+    let (fake, _calls, replies) = Fake::new("primary");
+    replies
+        .lock()
+        .expect("replies")
+        .push_back(Reply::far_quota());
+    let dir = tempfile::tempdir().expect("temp dir");
+    let usage = Arc::new(Ledger::open(&dir.path().join("usage.sqlite")).expect("usage"));
+    let server = TestServer::start(gateway_app(vec![fake.member()], None, usage, None)).await;
+    let mut client = Client::connect(&server, "/v1/responses").await;
+    let refused = client.turn(&create(None, json!([user("limited")]))).await;
+    let frame = refused.last().expect("error");
+    assert_eq!(frame["type"], "error");
+    assert_eq!(frame["status"], 429);
+    assert_eq!(frame["error"]["type"], "usage_limit_reached");
+    assert_eq!(frame["error"]["code"], "insufficient_quota");
+    assert_eq!(frame["error"]["resets_in_seconds"], 221_106);
+    assert_eq!(frame["headers"]["retry-after"], "221106");
+    assert_eq!(
+        frame["headers"]["x-codex-promo-message"],
+        "weekly quota used up"
+    );
 }
 
 #[tokio::test]
