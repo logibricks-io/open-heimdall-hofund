@@ -69,9 +69,11 @@ fn request(generation_config: &str) -> hofund_ir::Request {
 }
 
 fn rendered(request: &hofund_ir::Request, response: &Response) -> Value {
+    let mut response = response.clone();
+    response.strip_extensions();
     serde_json::from_slice(
         &GenerativeLanguage
-            .encode_response_for(request, response)
+            .encode_response_for(request, &response)
             .expect("encode response"),
     )
     .expect("response JSON")
