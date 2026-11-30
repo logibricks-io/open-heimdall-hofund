@@ -106,6 +106,7 @@ pub struct QuotaWindow {
     limit: Option<u64>,
     resets_at: Option<SystemTime>,
     blocking: bool,
+    aside: bool,
     trial_credits: bool,
     scope_model: Option<String>,
     models: Vec<String>,
@@ -203,6 +204,7 @@ impl QuotaWindow {
             limit,
             resets_at,
             blocking: true,
+            aside: false,
             trial_credits: false,
             scope_model: None,
             models: Vec::new(),
@@ -235,6 +237,13 @@ impl QuotaWindow {
     #[must_use]
     pub const fn with_blocking(mut self, blocking: bool) -> Self {
         self.blocking = blocking;
+        self
+    }
+
+    /// Excludes this display window from routing without changing its card.
+    #[must_use]
+    pub const fn with_aside(mut self, aside: bool) -> Self {
+        self.aside = aside;
         self
     }
 
@@ -363,6 +372,12 @@ impl QuotaWindow {
     #[must_use]
     pub const fn blocking(&self) -> bool {
         self.blocking
+    }
+
+    /// Whether this display window is excluded from routing.
+    #[must_use]
+    pub const fn aside(&self) -> bool {
+        self.aside
     }
 
     /// Whether this is a remaining trial or bonus credit window.

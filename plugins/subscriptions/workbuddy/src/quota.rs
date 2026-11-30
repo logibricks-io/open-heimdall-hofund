@@ -112,7 +112,9 @@ impl Summary {
             && self.kinds.extra.total == 0.0
             && let Some(extra) = listed_extra(&self.data, packages, site, now)
         {
-            let window = credit_window("Extra credits", extra)?.with_blocking(false);
+            let window = credit_window("Extra credits", extra)?
+                .with_blocking(false)
+                .with_aside(true);
             let index = self
                 .windows
                 .iter()
@@ -139,6 +141,7 @@ impl Summary {
         self.windows[plan_index] = self.windows[plan_index]
             .clone()
             .with_blocking(false)
+            .with_aside(true)
             .with_runs_out(
                 runs_out_at(&plan_lapses, now).map(|(at, _)| at),
                 runs_out_at(&plan_lapses, now).map(|(_, amount)| amount),
@@ -146,6 +149,7 @@ impl Summary {
         self.windows[extra_index] = self.windows[extra_index]
             .clone()
             .with_blocking(false)
+            .with_aside(true)
             .with_runs_out(
                 runs_out_at(&extra_lapses, now).map(|(at, _)| at),
                 runs_out_at(&extra_lapses, now).map(|(_, amount)| amount),
@@ -273,8 +277,12 @@ pub(crate) const fn package_page_limit() -> u32 {
 
 fn usage_of(kinds: Kinds) -> Result<Vec<QuotaWindow>, PluginError> {
     if kinds.plan.total > 0.0 && kinds.extra.total > 0.0 {
-        let plan = credit_window("Credits", kinds.plan)?.with_blocking(false);
-        let extra = credit_window("Extra credits", kinds.extra)?.with_blocking(false);
+        let plan = credit_window("Credits", kinds.plan)?
+            .with_blocking(false)
+            .with_aside(true);
+        let extra = credit_window("Extra credits", kinds.extra)?
+            .with_blocking(false)
+            .with_aside(true);
         let total = total_window(&plan, &extra, 0.0)?;
         return Ok(vec![plan, extra, total]);
     }
@@ -747,7 +755,10 @@ mod tests {
 
         let names: Vec<&str> = summary.windows.iter().map(|window| window.name()).collect();
         assert_eq!(names, ["Credits", "Extra credits", "Total credits"]);
+        assert!(summary.windows[0].aside());
+        assert!(summary.windows[1].aside());
         let total = summary.windows.last().expect("total credits");
+        assert!(!total.aside());
         assert_eq!(total.provider_amount(), Some(1362.17));
         assert_eq!(total.provider_limit(), Some(3500.0));
         assert_eq!(total.unit(), "credits");
