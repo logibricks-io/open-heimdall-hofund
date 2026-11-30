@@ -365,8 +365,17 @@ fn with_reset(window: &QuotaWindow, reset: SystemTime) -> Result<QuotaWindow, Pl
     let mut rebuilt = QuotaWindow::new(window.name(), window.used(), window.limit(), Some(reset))?
         .with_blocking(window.blocking())
         .with_aside(window.aside())
+        .with_display(window.display())
+        .with_held(window.held())
+        .with_trial_credits(window.trial_credits())
+        .with_models(window.models().to_vec())
+        .with_excluded_models(window.excluded_models().to_vec())
+        .with_pool(window.pool())
         .with_runs_out(window.runs_out_at(), window.runs_out())
         .with_outlasts(window.outlasts());
+    if let Some(model) = window.scope_model() {
+        rebuilt = rebuilt.with_scope_model(model);
+    }
     if let Some(span) = window.window_span() {
         rebuilt = rebuilt.with_window_span(span);
     }

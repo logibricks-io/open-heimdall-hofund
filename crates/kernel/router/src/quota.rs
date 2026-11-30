@@ -987,7 +987,11 @@ impl AllowanceWindow {
 
     fn at_reset(&self, used: f64) -> f64 {
         if self.outlasts > 0.0 && self.limit > 0.0 {
-            return (100.0 * (self.limit - self.amount - self.outlasts) / self.limit).max(0.0);
+            let remaining = self.limit - self.amount - self.outlasts;
+            if remaining <= self.limit * 1e-9 {
+                return 0.0;
+            }
+            return 100.0 * remaining / self.limit;
         }
         100.0 - used
     }
@@ -3161,6 +3165,28 @@ mod tests {
             allowance.pace("model", now)
         );
         assert_eq!(allowance.routing_renewals("model", now), [Some(runs_out)]);
+    }
+
+    #[test]
+    fn d304_r2_float_residue_does_not_restore_plan_reset() {
+        let now = at(1_900_000_000);
+        let reset = now + Duration::from_secs(25 * H + 720);
+        let runs_out = now + Duration::from_secs(217 * H);
+        let window = PluginWindow::new("Total credits", 25, Some(100), Some(reset))
+            .expect("window")
+            .with_provider_count(4738.91, 19032.99, "credits")
+            .with_runs_out(Some(runs_out), Some(100.0))
+            .with_outlasts(14294.08)
+            .with_window_span(Duration::from_secs(31 * 24 * H));
+        let allowance = allowance_of(vec![WindowInfo::from_plugin(&window)], now);
+        assert_eq!(
+            allowance.routing_renewals("model", now),
+            [Some(runs_out)],
+            "renewals were {:?}",
+            allowance.routing_renewals("model", now)
+        );
+        let expected = 100.0 * 100.0 / 19032.99 / 217.0;
+        assert!((allowance.pace("model", now) - expected).abs() < 1e-9);
     }
 
     #[test]
