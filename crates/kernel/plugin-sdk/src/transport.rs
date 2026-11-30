@@ -800,7 +800,7 @@ fn numeric_legal_refusal(body: &[u8]) -> bool {
 
 fn numeric_error_status(body: &[u8]) -> Option<u16> {
     let value = serde_json::from_slice::<serde_json::Value>(body).ok()?;
-    ["/error/code", "/error/status"]
+    ["/error/status", "/error/code"]
         .into_iter()
         .filter_map(|path| value.pointer(path)?.as_u64())
         .find_map(|status| {
@@ -816,10 +816,10 @@ pub fn status_for_error(body: &[u8]) -> u16 {
     let text = error_text(body);
     if numeric_legal_refusal(body) {
         451
-    } else if let Some(status) = numeric_error_status(body) {
-        status
     } else if is_context_overflow_error(400, body) {
         400
+    } else if let Some(status) = numeric_error_status(body) {
+        status
     } else if text.contains("overloaded") {
         529
     } else if credit_words(&text) && !text.contains("rate") {
@@ -2286,6 +2286,43 @@ mod tests {
                 "{body}"
             );
         }
+    }
+
+    #[test]
+    fn d312_context_overflow_precedes_numeric_status() {
+        for body in [
+            r#"{"error":{"message":"input exceeds the context window","status":500}}"#,
+            r#"{"error":{"code":503,"message":"prompt is too long"}}"#,
+        ] {
+            assert_eq!(super::status_for_error(body.as_bytes()), 400, "{body}");
+            assert_eq!(
+                super::carried_error(body.as_bytes(), false)
+                    .expect("carried error")
+                    .status(),
+                Some(400),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn d312_numeric_status_precedes_code() {
+        let both = r#"{"error":{"code":500,"status":429,"message":"busy"}}"#;
+        assert_eq!(super::status_for_error(both.as_bytes()), 429);
+        assert_eq!(
+            super::carried_error(both.as_bytes(), false)
+                .expect("carried error")
+                .status(),
+            Some(429)
+        );
+        let string_code = r#"{"error":{"code":"429","message":"busy"}}"#;
+        assert_eq!(super::status_for_error(string_code.as_bytes()), 502);
+        assert_eq!(
+            super::carried_error(string_code.as_bytes(), false)
+                .expect("carried error")
+                .status(),
+            Some(502)
+        );
     }
 
     #[test]
