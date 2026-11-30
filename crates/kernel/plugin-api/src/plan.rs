@@ -11,6 +11,7 @@ use crate::{HostContext, PluginError};
 #[non_exhaustive]
 pub struct PlanQuery {
     bases: Vec<String>,
+    provider_bases: Vec<String>,
     api_key: String,
     access_key_id: String,
     secret_access_key: String,
@@ -29,6 +30,7 @@ impl PlanQuery {
     pub fn new(bases: Vec<String>, api_key: impl Into<String>) -> Self {
         Self {
             bases,
+            provider_bases: Vec::new(),
             api_key: api_key.into(),
             access_key_id: String::new(),
             secret_access_key: String::new(),
@@ -71,6 +73,13 @@ impl PlanQuery {
         self
     }
 
+    /// Supplies the candidate base URLs for every enabled key, including this key.
+    #[must_use]
+    pub fn with_provider_bases(mut self, bases: Vec<String>) -> Self {
+        self.provider_bases = bases;
+        self
+    }
+
     /// Supplies optional team identifiers for a key's team-plan fallback.
     #[must_use]
     pub fn with_team(
@@ -101,6 +110,12 @@ impl PlanQuery {
     #[must_use]
     pub fn bases(&self) -> &[String] {
         &self.bases
+    }
+
+    /// Candidate base URLs for every enabled key, including this key.
+    #[must_use]
+    pub fn provider_bases(&self) -> &[String] {
+        &self.provider_bases
     }
 
     /// Inference API key. Callers must never log it.

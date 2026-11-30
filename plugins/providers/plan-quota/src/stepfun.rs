@@ -36,7 +36,16 @@ pub(crate) async fn read(
     platform: &str,
     app: &str,
 ) -> Result<Vec<PlanCard>, PluginError> {
-    if let Some(url) = key_usage_url(query) {
+    let key_usage_url = key_usage_url(query);
+    if key_usage_url.is_none()
+        && query
+            .provider_bases()
+            .iter()
+            .any(|base| base.contains("/step_plan"))
+    {
+        return Ok(Vec::new());
+    }
+    if let Some(url) = key_usage_url {
         let result = read_key_usage(query, host, &url).await;
         let can_fallback = !query.session_token().trim().is_empty() && !query.has_shared_plan();
         match result {
@@ -266,7 +275,7 @@ fn read_key_window(value: &Value, allowed: bool) -> Option<PlanWindow> {
             ("duration_seconds", 1.0),
         ] {
             if let Some(seconds) = number(value.get(field)).filter(|seconds| *seconds > 0.0) {
-                span = Some(Duration::from_secs_f64(seconds * unit));
+                span = Duration::try_from_secs_f64(seconds * unit).ok();
                 break;
             }
         }

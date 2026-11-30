@@ -167,6 +167,11 @@ fn job(
 ) -> Result<Option<Job>, DaemonError> {
     let secret = hofund_secrets::resolve(&key.entry.key).map_err(show)?;
     let plan_bases = bases(provider, key.entry.plan.as_deref(), registry)?;
+    let provider_bases = keys
+        .iter()
+        .filter_map(|key| bases(provider, key.entry.plan.as_deref(), registry).ok())
+        .flatten()
+        .collect();
     let shared_plan = keys.iter().any(|other| {
         other.id != key.id
             && bases(provider, other.entry.plan.as_deref(), registry)
@@ -180,6 +185,7 @@ fn job(
         .with_session_token(option(provider, "session_token")?)
         .with_sibling_keys(several)
         .with_shared_plan(shared_plan)
+        .with_provider_bases(provider_bases)
         .with_plan_url(option(provider, "plan_quota_url")?)
         .with_team(
             option(provider, "organization")?,

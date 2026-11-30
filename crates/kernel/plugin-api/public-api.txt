@@ -790,10 +790,12 @@ PlanQuery::fn new (bases : Vec < String > , api_key : impl Into < String >) -> S
 PlanQuery::fn organization (& self) -> & str
 PlanQuery::fn plan_url (& self) -> & str
 PlanQuery::fn project (& self) -> & str
+PlanQuery::fn provider_bases (& self) -> & [String]
 PlanQuery::fn secret_access_key (& self) -> & str
 PlanQuery::fn session_token (& self) -> & str
 PlanQuery::fn with_access_key (mut self , id : impl Into < String > , secret : impl Into < String >) -> Self
 PlanQuery::fn with_plan_url (mut self , url : impl Into < String >) -> Self
+PlanQuery::fn with_provider_bases (mut self , bases : Vec < String >) -> Self
 PlanQuery::fn with_session_token (mut self , token : impl Into < String >) -> Self
 PlanQuery::fn with_team (mut self , organization : impl Into < String > , project : impl Into < String > ,) -> Self
 PlanQuota

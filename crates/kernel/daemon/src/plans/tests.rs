@@ -225,6 +225,156 @@ async fn p13_many_plan_keys_read_eight_at_a_time() {
     );
 }
 
+const fn d308_region(
+    id: &'static str,
+    root: &'static str,
+) -> hofund_plugin_registry::CompiledRegion {
+    hofund_plugin_registry::CompiledRegion {
+        id,
+        name: id,
+        chat: root,
+        responses: "",
+        anthropic: root,
+        decide: "",
+        lists: false,
+        keys_url: "",
+        website: "",
+        site_host: "",
+        catalog: "",
+        models: None,
+        embeddings: &[],
+        drawers: &[],
+        videos: &[],
+    }
+}
+
+static D308_REGIONS: &[hofund_plugin_registry::CompiledRegion] = &[
+    d308_region("metered", "https://metered.example.test/v1"),
+    d308_region("limited", "https://limited.example.test/v1"),
+];
+static D308_PRESET: hofund_plugin_registry::CompiledPreset =
+    hofund_plugin_registry::CompiledPreset {
+        id: "mixed",
+        plugin: "test",
+        name: "Mixed",
+        kind: "relay",
+        short: "",
+        note: "",
+        catalog: "",
+        website: "",
+        keys_url: "",
+        site_host: "",
+        key_hint: "",
+        no_key: false,
+        no_list: false,
+        options_base: false,
+        hosts: false,
+        only: "",
+        models: &[],
+        header_hints: &[],
+        endpoint: "",
+        endpoint_hint: "",
+        endpoint_needed: "",
+        region_label: "",
+        decide: "",
+        chat: "",
+        responses: "",
+        anthropic: "",
+        generative: "",
+        realtime: "",
+        config: &[],
+        regions: D308_REGIONS,
+        zero_price_free: false,
+    };
+
+struct D308Registry;
+
+impl crate::DaemonRegistry for D308Registry {
+    fn factory(&self, id: &str) -> Option<Arc<dyn hofund_plugin_api::DynUpstreamFactory>> {
+        RegistryAdapter.factory(id)
+    }
+
+    fn is_kernel_factory(&self, id: &str) -> bool {
+        RegistryAdapter.is_kernel_factory(id)
+    }
+
+    fn builtin_factory_ids(&self) -> &'static [&'static str] {
+        RegistryAdapter.builtin_factory_ids()
+    }
+
+    fn builtin_protocols(&self) -> Vec<hofund_plugin_api::ProtocolId> {
+        RegistryAdapter.builtin_protocols()
+    }
+
+    fn find_preset(
+        &self,
+        id: &str,
+    ) -> Option<(
+        &'static hofund_plugin_registry::CompiledPreset,
+        Option<&'static str>,
+    )> {
+        (id == "mixed").then_some((&D308_PRESET, Some("metered")))
+    }
+
+    fn agents(&self) -> &'static [&'static hofund_plugin_api::AgentDescription] {
+        &[]
+    }
+
+    fn surfaces(&self) -> Vec<Arc<dyn hofund_plugin_api::InboundSurface>> {
+        Vec::new()
+    }
+
+    fn plan_quota(&self) -> Option<Arc<dyn hofund_plugin_api::PlanQuota>> {
+        struct Reader;
+
+        #[async_trait::async_trait]
+        impl hofund_plugin_api::PlanQuota for Reader {
+            fn support(&self, _query: &PlanQuery) -> PlanSupport {
+                PlanSupport::Certain
+            }
+
+            async fn read(
+                &self,
+                _query: &PlanQuery,
+                _host: &hofund_plugin_api::HostContext,
+            ) -> Result<Vec<PlanCard>, PluginError> {
+                Ok(Vec::new())
+            }
+        }
+
+        Some(Arc::new(Reader))
+    }
+}
+
+#[test]
+fn d308_plan_queries_include_every_enabled_key_endpoint() {
+    let config = config(
+        "[[providers]]\nid = \"mixed\"\npreset = \"mixed\"\napi_key = \"first\"\nkey_plan = \"metered\"\n\
+         [[providers.keys]]\nkey = \"second\"\nplan = \"limited\"\n\
+         [[providers.keys]]\nkey = \"disabled\"\nplan = \"limited\"\non = false\n\
+         [[routes]]\nmodel = \"demo\"\nupstreams = [\"mixed\"]\n",
+    );
+    let provider = &config.providers[0];
+    let keys = provider_keys::resolve(provider)
+        .expect("keys")
+        .into_iter()
+        .filter(|key| key.entry.on)
+        .collect::<Vec<_>>();
+    let registry: Arc<dyn crate::DaemonRegistry> = Arc::new(D308Registry);
+    let expected = [
+        "https://metered.example.test/v1",
+        "https://metered.example.test/v1",
+        "https://limited.example.test/v1",
+        "https://limited.example.test/v1",
+    ];
+    for key in &keys {
+        let job = super::job(provider, &keys, key, true, &registry)
+            .expect("query")
+            .expect("supported plan");
+        assert_eq!(job.query.provider_bases(), expected);
+    }
+}
+
 fn plan_job(support: PlanSupport) -> Job {
     let mut card = Quota {
         provider: "plans".to_owned(),

@@ -544,6 +544,127 @@ fn d308_usage(plan: &str, remaining: &str) -> Value {
     })
 }
 
+async fn d308_assert_mixed_payg_skipped(plan_first: bool, with_session: bool) {
+    let server = MockServer::start().await;
+    if with_session {
+        Mock::given(method("POST"))
+            .and(path(
+                "/api/step.openapi.devcenter.Dashboard/QueryStepPlanRateLimit",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "five_hour_usage_left_rate": 0.6,
+                "five_hour_usage_reset_time": "1793548815"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(
+                "/api/step.openapi.devcenter.Dashboard/GetStepPlanStatus",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                json!({"subscription": {"name": "Session-Plan", "expired_at": "1793000000"}}),
+            ))
+            .mount(&server)
+            .await;
+    }
+    let plan = vec![
+        format!("{}/step_plan/v1", server.uri()),
+        format!("{}/step_plan", server.uri()),
+    ];
+    let payg = vec![format!("{}/v1", server.uri()), server.uri()];
+    let mut provider_bases = if plan_first {
+        plan.clone()
+    } else {
+        payg.clone()
+    };
+    provider_bases.extend(if plan_first { payg.clone() } else { plan });
+    let mut query = PlanQuery::new(payg, "key-payg")
+        .with_provider_bases(provider_bases)
+        .with_sibling_keys(true)
+        .with_now(UNIX_EPOCH + Duration::from_secs(1_793_548_815));
+    if with_session {
+        let access =
+            jwt(json!({"activated": true, "oasis_id": "4161", "exp": 1_793_548_815 + 3600}));
+        let refresh = jwt(json!({
+            "device_id": "web-1", "oasis_id": "4161", "exp": 1_793_548_815 + 2_592_000
+        }));
+        query = query.with_session_token(format!("{access}...{refresh}"));
+    }
+    let result = read_source(
+        &Reader::default(),
+        &query,
+        &host().1,
+        Source::StepFun {
+            platform: server.uri(),
+            app: "20700".to_owned(),
+        },
+    )
+    .await;
+    let calls = server
+        .received_requests()
+        .await
+        .expect("requests")
+        .iter()
+        .map(|request| format!("{} {}", request.method, request.url.path()))
+        .collect::<Vec<_>>();
+    assert!(calls.is_empty(), "pay-as-you-go key made calls: {calls:?}");
+    let cards = result.expect("pay-as-you-go key in a mixed provider");
+    assert!(cards.is_empty(), "unexpected plan card: {cards:?}");
+}
+
+#[test]
+fn d308_payg_key_beside_plan_keys_without_session_is_skipped() {
+    hofund_kit_upstream::block_on(d308_assert_mixed_payg_skipped(true, false));
+}
+
+#[test]
+fn d308_payg_key_beside_plan_keys_with_session_is_skipped() {
+    hofund_kit_upstream::block_on(d308_assert_mixed_payg_skipped(true, true));
+}
+
+#[test]
+fn d308_payg_provider_with_plan_key_without_session_is_skipped() {
+    hofund_kit_upstream::block_on(d308_assert_mixed_payg_skipped(false, false));
+}
+
+#[test]
+fn d308_payg_provider_with_plan_key_with_session_is_skipped() {
+    hofund_kit_upstream::block_on(d308_assert_mixed_payg_skipped(false, true));
+}
+
+#[test]
+fn d308_step_plan_overflowing_window_durations_return_spanless_windows() {
+    hofund_kit_upstream::block_on(async {
+        let server = MockServer::start().await;
+        let mut usage = d308_usage("Plan-A", "1440000000");
+        usage["quota"]["windows"] = json!([
+            {"type": "custom-a", "used_percent": 25, "window_ms": 1e308},
+            {"type": "custom-b", "used_percent": 50, "duration_seconds": 1e308}
+        ]);
+        Mock::given(method("GET"))
+            .and(path("/step_plan/v1/usage"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(usage))
+            .mount(&server)
+            .await;
+        let query = PlanQuery::new(vec![format!("{}/step_plan/v1", server.uri())], "key-main");
+        let cards = read_source(
+            &Reader::default(),
+            &query,
+            &host().1,
+            Source::StepFun {
+                platform: server.uri(),
+                app: "20700".to_owned(),
+            },
+        )
+        .await
+        .expect("overflowing durations leave partial windows");
+        assert_eq!(cards[0].windows()[0].span(), None);
+        assert_eq!(cards[0].windows()[0].used(), 25.0);
+        assert_eq!(cards[0].windows()[1].span(), None);
+        assert_eq!(cards[0].windows()[1].used(), 50.0);
+    });
+}
+
 #[test]
 fn d308_step_plan_keys_read_their_own_usage_without_sessions() {
     hofund_kit_upstream::block_on(async {
@@ -866,7 +987,9 @@ fn d308_step_plan_session_fallback_never_crosses_key_accounts() {
             .iter()
             .filter(|request| request.url.path() == "/step_plan/v1/usage")
             .count();
-        let payg = PlanQuery::new(vec![format!("{}/v1", server.uri())], "key-main")
+        let payg_bases = vec![format!("{}/v1", server.uri())];
+        let payg = PlanQuery::new(payg_bases.clone(), "key-main")
+            .with_provider_bases(payg_bases)
             .with_now(query.now())
             .with_session_token(query.session_token());
         let cards = read_source(&reader, &payg, &host, source)
