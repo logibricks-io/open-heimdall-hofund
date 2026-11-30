@@ -1223,6 +1223,16 @@ fn decode_usage(mut object: Object) -> Result<Usage, CodecError> {
     let output_tokens = take_u64(&mut object, "output_tokens")?;
     let cache_read_tokens = take_u64(&mut object, "cache_read_input_tokens")?;
     let reported_write = take_u64(&mut object, "cache_creation_input_tokens")?;
+    let reasoning_tokens = match object
+        .get("output_tokens_details")
+        .and_then(Value::as_object)
+    {
+        Some(details) => {
+            let mut details = details.clone();
+            take_u64(&mut details, "thinking_tokens")?
+        }
+        None => None,
+    };
     let (five_minute, one_hour) = match take_object(&mut object, "cache_creation")? {
         Some(mut creation) => (
             take_u64(&mut creation, "ephemeral_5m_input_tokens")?,
@@ -1240,7 +1250,7 @@ fn decode_usage(mut object: Object) -> Result<Usage, CodecError> {
         cache_write_tokens,
         cache_write_5m_tokens,
         cache_write_1h_tokens,
-        reasoning_tokens: None,
+        reasoning_tokens,
         advisor_calls: crate::advisor::calls_from(&mut object),
         extensions: Extensions::from_map(object),
     })
