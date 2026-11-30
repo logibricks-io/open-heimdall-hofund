@@ -667,6 +667,30 @@ fn is_event_stream(response: &reqwest::Response) -> bool {
         .is_some_and(|value| value.trim().eq_ignore_ascii_case("text/event-stream"))
 }
 
+fn check_whole_response(
+    status: u16,
+    headers: &reqwest::header::HeaderMap,
+    bytes: &[u8],
+) -> Result<(), ProviderError> {
+    let content_type = headers
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    let content_encoding = headers
+        .get(reqwest::header::CONTENT_ENCODING)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    if let Some(why) = hofund_plugin_sdk::transport::not_an_api_reply(
+        status,
+        content_type,
+        content_encoding,
+        bytes,
+    ) {
+        return Err(ProviderError::status(502, why));
+    }
+    Ok(())
+}
+
 impl Sent<'_> {
     /// Reads or streams the successful response into a completion.
     pub(crate) async fn complete(self) -> Result<Completion, ProviderError> {
@@ -683,7 +707,10 @@ impl Sent<'_> {
         // Cross-protocol only. Extensions are stripped on the way back,
         // except a served `service_tier`.
         if self.streaming && self.asked_whole && !is_event_stream(&self.response) {
+            let status = self.response.status().as_u16();
+            let headers = self.response.headers().clone();
             let bytes = self.response.bytes().await.map_err(map_body)?;
+            check_whole_response(status, &headers, &bytes)?;
             if crate::stream_off::is_stream(&bytes) {
                 let codec = self.codec;
                 let events = SseEvents::new(
@@ -987,8 +1014,11 @@ pub(crate) async fn raw_completion(
     if streaming && (!asked_whole || is_event_stream(&response)) {
         return raw_stream(response, codec).await;
     }
+    let whole_metadata =
+        asked_whole.then(|| (response.status().as_u16(), response.headers().clone()));
     let bytes = response.bytes().await.map_err(map_body)?;
-    let bytes = if asked_whole {
+    let bytes = if let Some((status, headers)) = whole_metadata {
+        check_whole_response(status, &headers, &bytes)?;
         crate::stream_off::whole_as_stream(codec, &bytes)
             .map(bytes::Bytes::from)
             .unwrap_or(bytes)

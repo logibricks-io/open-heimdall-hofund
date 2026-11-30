@@ -155,6 +155,7 @@ pub struct Target {
     classify: Option<StatusClassify>,
     state: Arc<hofund_quirks::RequestState>,
     allocation_quota_rate: bool,
+    stream_off: bool,
     chatgpt_codex_zstd: bool,
     request_body_gzip: bool,
     observe: Option<Observe>,
@@ -182,6 +183,7 @@ impl Target {
             classify: None,
             state: Arc::new(hofund_quirks::RequestState::default()),
             allocation_quota_rate: false,
+            stream_off: false,
             chatgpt_codex_zstd: false,
             request_body_gzip: false,
             observe: None,
@@ -240,6 +242,13 @@ impl Target {
     #[must_use]
     pub const fn allocation_quota_rate(mut self, enabled: bool) -> Self {
         self.allocation_quota_rate = enabled;
+        self
+    }
+
+    /// Asks streamed requests for whole replies and rebuilds the client stream.
+    #[must_use]
+    pub const fn stream_off(mut self, enabled: bool) -> Self {
+        self.stream_off = enabled;
         self
     }
 
@@ -364,6 +373,7 @@ impl fmt::Debug for Target {
             .field("classify", &self.classify.is_some())
             .field("state", &self.state)
             .field("allocation_quota_rate", &self.allocation_quota_rate)
+            .field("stream_off", &self.stream_off)
             .field("chatgpt_codex_zstd", &self.chatgpt_codex_zstd)
             .field("request_body_gzip", &self.request_body_gzip)
             .field("observe", &self.observe.is_some())
@@ -433,6 +443,8 @@ pub struct Sent {
     codec: &'static dyn Codec,
     cross_protocol: bool,
     streaming: bool,
+    asked_whole: bool,
+    inbound: ProtocolId,
     unwrap: Option<Unwrap>,
     watch: Option<(usize, Watch)>,
     observe: Option<Observe>,
@@ -467,10 +479,18 @@ impl Sent {
     /// stream reports an upstream failure.
     pub async fn complete(self) -> Result<Completion, PluginError> {
         let (codec, cross_protocol, streaming) = (self.codec, self.cross_protocol, self.streaming);
+        let inbound = self.inbound;
+        let reconstruct = self.asked_whole && !is_event_stream(&self.response);
         let allocation_quota_rate = self.allocation_quota_rate;
         let messages_base = self.messages_base.clone();
         let body = self.into_body();
-        if cross_protocol {
+        if reconstruct {
+            if cross_protocol {
+                whole_decoded(body, codec, inbound, allocation_quota_rate, messages_base).await
+            } else {
+                whole_raw(body, codec, allocation_quota_rate, messages_base).await
+            }
+        } else if cross_protocol {
             decoded(body, codec, streaming, allocation_quota_rate, messages_base).await
         } else {
             raw(body, codec, streaming, allocation_quota_rate, messages_base).await
@@ -524,17 +544,16 @@ impl Sent {
 
     /// The body with the observe, the watch, and the unwrap applied, in that order.
     fn into_body(self) -> BodyStream {
+        let streaming = self.streaming && (!self.asked_whole || is_event_stream(&self.response));
         let mut body = self.response.into_body();
         if let Some(observe) = self.observe {
             body = observed(body, observe);
         }
-        if self.streaming
-            && let Some((limit, watch)) = self.watch
-        {
+        if streaming && let Some((limit, watch)) = self.watch {
             body = watched(body, limit, watch);
         }
         if let Some(unwrap) = self.unwrap {
-            body = unwrapped(body, unwrap, self.streaming);
+            body = unwrapped(body, unwrap, streaming);
         }
         body
     }
@@ -693,8 +712,13 @@ pub async fn send(
 ) -> Result<Sent, PluginError> {
     let (codec, prepare, path) = route(target.protocol)?;
     let cross_protocol = codec.id() != inbound.as_str();
+    let mut request = request;
     let streaming = request.stream;
-    let method = if streaming {
+    let asked_whole = streaming && target.stream_off;
+    if asked_whole {
+        request.stream = false;
+    }
+    let method = if request.stream {
         Method::Stream
     } else {
         Method::Generate
@@ -712,7 +736,7 @@ pub async fn send(
         let model = request.model.clone();
         let body = prepare_body(target, codec, request, prepare, inbound)?;
         (
-            converse_call(target, &model, streaming, body)?.1,
+            converse_call(target, &model, streaming && !asked_whole, body)?.1,
             String::new(),
         )
     } else {
@@ -727,9 +751,17 @@ pub async fn send(
         };
         let body = prepare_body(target, codec, request, prepare, inbound)?;
         let (body, added) = rewritten(target.rewrite.as_ref(), body);
+        let body = if asked_whole {
+            crate::stream_off::whole_request_body(codec, body)
+        } else {
+            body
+        };
         let mut call = call(target, codec, secret, url.clone())?;
         for (name, value) in added {
             call = call.replace_header(&name, value, true);
+        }
+        if asked_whole {
+            call = call.replace_header("accept", "application/json", false);
         }
         let mut body = body;
         if target.chatgpt_codex_zstd {
@@ -758,6 +790,8 @@ pub async fn send(
         codec,
         cross_protocol,
         streaming,
+        asked_whole,
+        inbound,
         unwrap: target.unwrap.clone(),
         watch: None,
         observe,
@@ -1705,6 +1739,70 @@ async fn collect(mut body: BodyStream) -> Result<Vec<u8>, PluginError> {
     Ok(bytes)
 }
 
+fn is_event_stream(response: &HttpResponse) -> bool {
+    response
+        .headers()
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("text/event-stream"))
+}
+
+async fn whole_raw(
+    body: BodyStream,
+    codec: &dyn Codec,
+    allocation_quota_rate: bool,
+    messages_base: Option<String>,
+) -> Result<Completion, PluginError> {
+    let bytes = collect(body).await?;
+    let bytes = crate::stream_off::whole_as_stream(codec, &bytes).unwrap_or(bytes);
+    if let Some(error) = carried_error(&bytes, allocation_quota_rate) {
+        return Err(account_off_stream(messages_base.as_deref(), error));
+    }
+    Ok(tag_codec(
+        codec,
+        Completion::Raw(BodyStream::from_bytes(bytes)),
+    ))
+}
+
+async fn whole_decoded(
+    body: BodyStream,
+    codec: &dyn Codec,
+    inbound: ProtocolId,
+    allocation_quota_rate: bool,
+    messages_base: Option<String>,
+) -> Result<Completion, PluginError> {
+    let bytes = collect(body).await?;
+    if crate::stream_off::is_stream(&bytes) {
+        return decoded(
+            BodyStream::from_bytes(bytes),
+            codec,
+            true,
+            allocation_quota_rate,
+            messages_base,
+        )
+        .await;
+    }
+    if let Some(error) = carried_error(&bytes, allocation_quota_rate) {
+        return Err(account_off_stream(messages_base.as_deref(), error));
+    }
+    let mut response = codec
+        .decode_response(&bytes)
+        .map_err(|error| PluginError::decode(error.to_string()))?;
+    hofund_codec::service_tier::retain_response_tier(&mut response);
+    let events = crate::stream_off::response_events(response, inbound.as_str())
+        .into_iter()
+        .map(|mut event| {
+            event.strip_extensions();
+            hofund_codec::service_tier::retain_served_tier(&mut event);
+            Ok(event)
+        });
+    Ok(tag_codec(
+        codec,
+        Completion::Stream(Box::pin(futures_util::stream::iter(events))),
+    ))
+}
+
 async fn decoded(
     body: BodyStream,
     codec: &dyn Codec,
@@ -2156,6 +2254,8 @@ pub async fn decode_upstream_response(
         codec,
         cross_protocol,
         streaming: true,
+        asked_whole: false,
+        inbound,
         unwrap: None,
         watch: None,
         observe: None,

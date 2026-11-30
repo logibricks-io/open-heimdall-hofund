@@ -280,30 +280,56 @@ async fn d312_default_still_streams_and_unary_calls_stay_unary() {
 }
 
 #[tokio::test]
-async fn d312_unexpected_or_already_streamed_bodies_pass_through() {
-    for body in [
-        "<html>not a reply</html>".to_owned(),
-        "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"pong\"}}]}\n\ndata: [DONE]\n\n".to_owned(),
+async fn d312_non_api_success_is_refused_and_already_streamed_body_passes_through() {
+    for (content_type, body) in [
+        ("text/html", "<html>not a reply</html>"),
+        ("application/json", ""),
+        ("application/json", "this is not JSON"),
     ] {
+        assert!(
+            hofund_plugin_sdk::transport::not_an_api_reply(200, content_type, "", body.as_bytes())
+                .is_some()
+        );
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/v1/chat/completions"))
-            .respond_with(ResponseTemplate::new(200).set_body_string(body.clone()))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(body, content_type))
             .expect(1)
             .mount(&server)
             .await;
         let mut endpoint = Endpoint::new("whole", format!("{}/v1", server.uri()));
         endpoint.stream_off = true;
         let provider = OpenAiCompat::new(OpenAiProtocol::Chat, endpoint).expect("adapter");
-        let bytes = completion_bytes(
-            provider
-                .execute(request(true), "openai-chat")
-                .await
-                .expect("upstream body"),
-        )
-        .await;
-        assert_eq!(bytes, body.as_bytes());
+        let error = match provider.execute(request(true), "openai-chat").await {
+            Err(error) => error,
+            Ok(_) => panic!("non-API success became a completion: {content_type} {body:?}"),
+        };
+        assert_eq!(error.status, Some(502));
     }
+
+    let body = "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"pong\"}}]}\n\ndata: [DONE]\n\n";
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(body),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let mut endpoint = Endpoint::new("whole", format!("{}/v1", server.uri()));
+    endpoint.stream_off = true;
+    let provider = OpenAiCompat::new(OpenAiProtocol::Chat, endpoint).expect("adapter");
+    let bytes = completion_bytes(
+        provider
+            .execute(request(true), "openai-chat")
+            .await
+            .expect("event stream"),
+    )
+    .await;
+    assert_eq!(bytes, body.as_bytes());
 }
 
 #[tokio::test]

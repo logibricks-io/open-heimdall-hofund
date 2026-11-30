@@ -65,6 +65,27 @@ fn chat_reasoning_body() -> Value {
     })
 }
 
+fn chat_tool_body() -> Value {
+    json!({
+        "id": "chatcmpl-tool",
+        "object": "chat.completion",
+        "model": "demo",
+        "choices": [{
+            "index": 0,
+            "message": {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "weather", "arguments": "{\"city\":\"Paris\"}"}
+                }]
+            },
+            "finish_reason": "tool_calls"
+        }]
+    })
+}
+
 fn chat_unsupported_parts_body() -> Value {
     json!({
         "id": "chatcmpl-parts",
@@ -204,6 +225,33 @@ async fn d312_translated_messages_client_uses_content_order_indices() {
     assert_eq!(event_indices(&events, "content_block_start"), [0, 1]);
     assert_eq!(event_indices(&events, "content_block_delta"), [0, 1]);
     assert_eq!(start_types(&events), ["thinking", "text"]);
+}
+
+#[tokio::test]
+async fn d312_converse_tool_reply_uses_content_position_zero() {
+    let completion = execute_whole("chat", "bedrock-converse", chat_tool_body()).await;
+    let Completion::Stream(mut stream) = completion.peel() else {
+        panic!("expected translated events");
+    };
+    let mut events = Vec::new();
+    while let Some(event) = stream.next().await {
+        events.push(event.expect("translated event"));
+    }
+    let tool = events
+        .iter()
+        .find_map(|event| match event {
+            StreamEvent::ContentBlockStart(start)
+                if matches!(start.block, hofund_ir::BlockStart::ToolCall { .. }) =>
+            {
+                Some(start)
+            }
+            _ => None,
+        })
+        .expect("tool block");
+    assert_eq!(tool.index, 0);
+    hofund_codec::Converse
+        .encode_stream(&events)
+        .expect("Converse client stream");
 }
 
 #[tokio::test]
