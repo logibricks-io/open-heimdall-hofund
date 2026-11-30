@@ -3100,12 +3100,13 @@ impl DispatchState {
                             }
                         }
                     }
-                    if decision::outgrown(&error) {
+                    if decision::outgrown(&error) || decision::image_size_limit_refused(&error) {
                         // As long on every account of this model; another
-                        // member not known to be too small may hold it.
-                        // An overflow is not the allowance failure that asks
-                        // a member left out for its window.
-                        if error.status() != Some(413) {
+                        // member not known to be too small may hold it. An
+                        // image-size cap says nothing about the context room.
+                        // Neither is the allowance failure that asks a member
+                        // left out for its window.
+                        if decision::outgrown(&error) && error.status() != Some(413) {
                             self.needs_room = Some(self.input_tokens);
                         }
                         if record_overflow && let Some(affinity) = &self.affinity {

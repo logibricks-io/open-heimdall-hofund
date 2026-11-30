@@ -67,6 +67,25 @@ static RETIRED_WORDS: LazyLock<Regex> = LazyLock::new(|| {
 static REFUSED_WORDS: LazyLock<Regex> =
     LazyLock::new(|| re("(?i)unapproved channel|illegal api invocation"));
 
+/// A member's per-image or image-payload size cap, not a request-shape,
+/// image-format, image-count, or model-context refusal.
+static IMAGE_SIZE_LIMIT_WORDS: LazyLock<Regex> = LazyLock::new(|| {
+    re(
+        r"(?i)\b(?:images?|pictures?|photos?)\b[^.!?\r\n]{0,40}\b(?:larger than|too large|exceed(?:s|ed)?|over)\b[^.!?\r\n]{0,30}\b\d+(?:\.\d+)?\s*(?:bytes?|b|[kmgt]i?b|kilobytes?|megabytes?|gigabytes?)\b|\b(?:maximum|max)\b[^.!?\r\n]{0,30}\b(?:images?|pictures?|photos?)\b[^.!?\r\n]{0,25}\b(?:size|payload)\b|\b(?:images?|pictures?|photos?)\b[^.!?\r\n]{0,25}\b(?:size|payload|file size)\b[^.!?\r\n]{0,35}\b(?:limit|max(?:imum)?)\b|\b(?:images?|pictures?|photos?)\b[^.!?\r\n]{0,25}\b(?:size|payload)\b[^.!?\r\n]{0,25}\b(?:exceed(?:s|ed)?|over)\b[^.!?\r\n]{0,25}\b\d+(?:\.\d+)?\s*(?:bytes?|b|[kmgt]i?b|kilobytes?|megabytes?|gigabytes?)\b",
+    )
+});
+
+/// Whether an explicit image-size cap may be accepted by a sibling member.
+pub(crate) fn image_size_limit_refused(error: &PluginError) -> bool {
+    let Some(status) = error.status() else {
+        return false;
+    };
+    let text = words_of(error.message());
+    matches!(status, 400 | 413)
+        && !too_long(status, &text)
+        && IMAGE_SIZE_LIMIT_WORDS.is_match(&text)
+}
+
 /// The vendor's API cannot read the request's shape.
 static SHAPE_WORDS: LazyLock<Regex> = LazyLock::new(|| {
     re(
@@ -191,6 +210,7 @@ pub(crate) fn allows(error: &PluginError, connect_errors: bool, statuses: &BTree
         return false;
     }
     if status == 451
+        || image_size_limit_refused(error)
         || safety_refused(error)
         || statuses.contains(&status)
         || api_refused(status, &text)
@@ -300,6 +320,7 @@ pub(crate) fn rests(error: &PluginError) -> bool {
         .status()
         .is_some_and(|status| status == 451 || api_refused(status, message))
         || too_long(400, message)
+        || image_size_limit_refused(error)
         || REFUSED_WORDS.is_match(message)
         || PROTECTION_WORDS.is_match(message)
         || safety_refused(error)
@@ -358,6 +379,7 @@ pub(crate) fn too_long_unsaid(
     }
     let text = words_of(error.message());
     if overflowed(status, &text)
+        || image_size_limit_refused(error)
         || error.is_credit()
         || error.kind() == PluginErrorKind::Quota
         || QUOTA_WORDS.is_match(&text)
@@ -877,6 +899,67 @@ mod tests {
         let told = refusal_told(error, "demo", "first");
         assert_eq!(told.status(), Some(451));
         assert_eq!(told.message(), body);
+    }
+
+    #[test]
+    fn d306_image_size_refusal_retry_classification() {
+        for (status, body) in [
+            (
+                400,
+                r#"{"error":{"message":"model rejects images larger than 1048576 bytes"}}"#,
+            ),
+            (413, r#"{"error":{"message":"Maximum image size is 1 MB"}}"#),
+            (400, r#"{"error":{"message":"Image size exceeds 2 MiB"}}"#),
+        ] {
+            let error = PluginError::status_error(status, body);
+            assert!(image_size_limit_refused(&error), "{status} {body}");
+            assert!(allows(&error, false, &none()), "{status} {body}");
+            assert!(!rests(&error), "{status} {body}");
+            assert!(
+                too_long_unsaid(&error, 2_000, Some(1_000), "demo", "first").is_none(),
+                "{status} {body}"
+            );
+        }
+
+        for (status, body) in [
+            (400, "messages: field required"),
+            (400, "unsupported image format"),
+            (
+                400,
+                "unsupported image format. Request exceeds the maximum size",
+            ),
+            (400, "Maximum images per request is 4"),
+            (400, "images exceed maximum count of 4"),
+            (400, "images exceeded request rate limit"),
+            (
+                413,
+                "Image size is 2 MiB. Request exceeds the model context length",
+            ),
+            (413, "Request exceeds the maximum size"),
+            (413, "request exceeds the model context length"),
+            (401, "images larger than 1048576 bytes"),
+            (403, "images larger than 1048576 bytes"),
+            (429, "images larger than 1048576 bytes"),
+            (422, "images larger than 1048576 bytes"),
+        ] {
+            let error = PluginError::status_error(status, body);
+            assert!(!image_size_limit_refused(&error), "{status} {body}");
+        }
+
+        let rate = PluginError::status_error(400, "images exceeded request rate limit");
+        assert!(allows(&rate, false, &none()));
+        for body in [
+            "messages: field required",
+            "unsupported image format",
+            "Maximum images per request is 4",
+            "images exceed maximum count of 4",
+        ] {
+            assert!(!allows(
+                &PluginError::status_error(400, body),
+                false,
+                &none()
+            ));
+        }
     }
 
     #[test]
