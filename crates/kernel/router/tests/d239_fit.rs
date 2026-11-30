@@ -18,6 +18,8 @@ use hofund_router::{
 enum Script {
     Ok,
     Status(u16),
+    Connect,
+    Overflow,
     Quota,
     Credit,
     /// A short rate-limit pause, one second, which still passes.
@@ -59,6 +61,11 @@ impl Member for Fake {
                 Ok(Completion::Unary(Box::new(Response::new(message))))
             }
             Script::Status(status) => Err(PluginError::status_error(status, "unavailable")),
+            Script::Connect => Err(PluginError::connect("dial failed")),
+            Script::Overflow => Err(PluginError::status_error(
+                400,
+                "context_length_exceeded: prompt is too long",
+            )),
             Script::Quota => Err(PluginError::quota_status(429, "quota")),
             Script::Credit => Err(PluginError::credit_status(402, "credit")),
             Script::Soon(status) => Err(PluginError::status_error(status, "unavailable")
@@ -171,7 +178,7 @@ async fn d239_fit_leaves_a_window_the_estimate_exceeds_until_last() {
 }
 
 #[tokio::test]
-async fn d239_fit_a_fitting_member_500_does_not_ask_the_too_small_member() {
+async fn d313_fit_asks_the_too_small_member_after_5xx_outages() {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let hops = vec![
         scripted("narrow", Some(4_000), &seen, Script::Ok),
@@ -179,17 +186,14 @@ async fn d239_fit_a_fitting_member_500_does_not_ask_the_too_small_member() {
         scripted("unknown", None, &seen, Script::Status(500)),
     ];
     let router = router("fit", hops);
-    let error = match router.dispatch(&long_request(20_000), "test").await {
-        Ok(_) => panic!("the fitting member failed"),
-        Err(error) => error,
-    };
-    let RouterError::Upstream { error, .. } = error else {
-        panic!("upstream error");
-    };
-    assert_eq!(error.status(), Some(500));
-    // Unknown stays with the members that may hold the request. The 500 is a
-    // passing failure, so the window the estimate already exceeds is not asked.
-    assert_eq!(seen.lock().expect("seen").as_slice(), ["wide", "unknown"]);
+    router
+        .dispatch(&long_request(20_000), "test")
+        .await
+        .expect("the too-small member answers after both outages");
+    assert_eq!(
+        seen.lock().expect("seen").as_slice(),
+        ["wide", "unknown", "narrow"]
+    );
 }
 
 #[tokio::test]
@@ -212,7 +216,7 @@ async fn d239_fit_asks_the_too_small_member_after_allowance_failures() {
 }
 
 #[tokio::test]
-async fn d239_fit_an_earlier_other_failure_blocks_the_too_small_member() {
+async fn d313_fit_an_earlier_outage_does_not_block_the_last_resort() {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let hops = vec![
         scripted("narrow", Some(4_000), &seen, Script::Ok),
@@ -220,10 +224,148 @@ async fn d239_fit_an_earlier_other_failure_blocks_the_too_small_member() {
         scripted("wide", Some(1_000_000), &seen, Script::Quota),
     ];
     let router = router("fit", hops);
-    if router.dispatch(&long_request(20_000), "test").await.is_ok() {
-        panic!("an earlier 500 blocks the last resort");
+    router
+        .dispatch(&long_request(20_000), "test")
+        .await
+        .expect("the too-small member answers");
+    assert_eq!(
+        seen.lock().expect("seen").as_slice(),
+        ["mid", "wide", "narrow"]
+    );
+}
+
+#[tokio::test]
+async fn d313_fit_outage_passes_on_the_too_small_members_overflow() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let hops = vec![
+        scripted("narrow", Some(4_000), &seen, Script::Overflow),
+        scripted("wide", Some(1_000_000), &seen, Script::Status(503)),
+    ];
+    let router = router("fit", hops);
+    let error = match router.dispatch(&long_request(20_000), "test").await {
+        Ok(_) => panic!("the too-small member refused the request"),
+        Err(error) => error,
+    };
+    let RouterError::Upstream { upstream_id, error } = error else {
+        panic!("upstream error");
+    };
+    assert_eq!(upstream_id, "narrow");
+    assert_eq!(error.status(), Some(400));
+    assert!(error.message().contains("context_length_exceeded"));
+    assert_eq!(seen.lock().expect("seen").as_slice(), ["wide", "narrow"]);
+}
+
+#[tokio::test]
+async fn d313_fit_outage_is_told_when_the_too_small_member_also_fails() {
+    for own_status in [500, 401] {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let hops = vec![
+            scripted("narrow", Some(4_000), &seen, Script::Status(own_status)),
+            scripted("wide", Some(1_000_000), &seen, Script::Status(503)),
+        ];
+        let router = router("fit", hops);
+        let error = match router.dispatch(&long_request(20_000), "test").await {
+            Ok(_) => panic!("both members failed"),
+            Err(error) => error,
+        };
+        let RouterError::Upstream { upstream_id, error } = error else {
+            panic!("upstream error");
+        };
+        assert_eq!(upstream_id, "wide", "fallback status {own_status}");
+        assert_eq!(error.status(), Some(503), "fallback status {own_status}");
+        assert_eq!(
+            seen.lock().expect("seen").as_slice(),
+            ["wide", "narrow"],
+            "fallback status {own_status}"
+        );
     }
-    assert_eq!(seen.lock().expect("seen").as_slice(), ["mid", "wide"]);
+}
+
+#[tokio::test]
+async fn d313_fit_first_of_every_outage_is_told_when_the_fallback_fails() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let hops = vec![
+        scripted("narrow", Some(4_000), &seen, Script::Status(500)),
+        scripted("first", Some(100_000), &seen, Script::Status(503)),
+        scripted("second", Some(1_000_000), &seen, Script::Status(502)),
+    ];
+    let router = router("fit", hops);
+    let error = match router.dispatch(&long_request(20_000), "test").await {
+        Ok(_) => panic!("all members failed"),
+        Err(error) => error,
+    };
+    let RouterError::Upstream { upstream_id, error } = error else {
+        panic!("upstream error");
+    };
+    assert_eq!(upstream_id, "first");
+    assert_eq!(error.status(), Some(503));
+    assert_eq!(
+        seen.lock().expect("seen").as_slice(),
+        ["first", "second", "narrow"]
+    );
+}
+
+#[tokio::test]
+async fn d313_fit_dial_failure_asks_the_too_small_member() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let hops = vec![
+        scripted("narrow", Some(4_000), &seen, Script::Overflow),
+        scripted("wide", Some(1_000_000), &seen, Script::Connect),
+    ];
+    let router = router("fit", hops);
+    let error = match router.dispatch(&long_request(20_000), "test").await {
+        Ok(_) => panic!("the too-small member refused the request"),
+        Err(error) => error,
+    };
+    let RouterError::Upstream { upstream_id, error } = error else {
+        panic!("upstream error");
+    };
+    assert_eq!(upstream_id, "narrow");
+    assert_eq!(error.status(), Some(400));
+    assert_eq!(seen.lock().expect("seen").as_slice(), ["wide", "narrow"]);
+}
+
+#[tokio::test]
+async fn d313_fit_allowance_is_told_when_the_too_small_members_key_fails() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let hops = vec![
+        scripted("narrow", Some(4_000), &seen, Script::Status(401)),
+        scripted("wide", Some(1_000_000), &seen, Script::Quota),
+    ];
+    let router = router("fit", hops);
+    let error = match router.dispatch(&long_request(20_000), "test").await {
+        Ok(_) => panic!("both members failed"),
+        Err(error) => error,
+    };
+    let RouterError::Upstream { upstream_id, error } = error else {
+        panic!("upstream error");
+    };
+    assert_eq!(upstream_id, "wide");
+    assert_eq!(error.status(), Some(429));
+    assert_eq!(seen.lock().expect("seen").as_slice(), ["wide", "narrow"]);
+}
+
+#[tokio::test]
+async fn d313_fit_non_outage_failures_do_not_ask_the_too_small_member() {
+    for status in [400, 401, 429] {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let hops = vec![
+            scripted("narrow", Some(4_000), &seen, Script::Ok),
+            scripted("wide", Some(1_000_000), &seen, Script::Status(status)),
+        ];
+        let router = router("fit", hops);
+        assert!(
+            router
+                .dispatch(&long_request(20_000), "test")
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            seen.lock().expect("seen").as_slice(),
+            ["wide"],
+            "status {status}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -298,7 +440,7 @@ async fn d239_fit_replan_then_allowance_asks_the_left_out_member() {
 }
 
 #[tokio::test]
-async fn d239_fit_a_replanned_500_does_not_ask_the_left_out_member() {
+async fn d313_fit_asks_the_left_out_member_after_a_replanned_outage() {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let hops = vec![
         sequenced("narrow", Some(4_000), &seen, vec![Script::Ok]),
@@ -307,9 +449,12 @@ async fn d239_fit_a_replanned_500_does_not_ask_the_left_out_member() {
     // Three seconds covers the first two-second pause and not the next one.
     let (result, waits) =
         ask_waiting(hops, Some(Duration::from_secs(3)), &long_request(20_000)).await;
-    assert!(result.is_err(), "a 500 that keeps passing is the error");
+    result.expect("the left-out member answers after the replan budget");
     assert_eq!(waits.len(), 1, "replanned once");
-    assert_eq!(seen.lock().expect("seen").as_slice(), ["wide", "wide"]);
+    assert_eq!(
+        seen.lock().expect("seen").as_slice(),
+        ["wide", "wide", "narrow"]
+    );
 }
 
 #[tokio::test]
