@@ -613,10 +613,10 @@ fn r55b_profile_usage_adds_listed_extra_and_plan_reset() {
         ]}}"#,
     );
     let windows = block_on(subscription(&host, None).quota(&id, host.context())).expect("quota");
-    assert_eq!(windows.len(), 2);
+    assert_eq!(windows.len(), 3);
     assert_eq!(windows[0].name(), "Credits");
     assert_eq!(windows[0].used(), 0);
-    assert!(windows[0].blocking());
+    assert!(!windows[0].blocking());
     assert_eq!(
         windows[0].resets_at(),
         hofund_plugin_sdk::time::parse_rfc3339("2026-10-31T15:59:59Z")
@@ -624,6 +624,12 @@ fn r55b_profile_usage_adds_listed_extra_and_plan_reset() {
     assert_eq!(windows[1].name(), "Extra credits");
     assert_eq!(windows[1].used(), 7);
     assert!(!windows[1].blocking());
+    assert_eq!(windows[2].name(), "Total credits");
+    assert_eq!(windows[2].used(), 3);
+    assert!(windows[2].blocking());
+    assert_eq!(windows[2].provider_amount(), Some(20.0));
+    assert_eq!(windows[2].provider_limit(), Some(800.0));
+    assert_eq!(windows[2].resets_at(), windows[0].resets_at());
 
     let calls = host.http().calls();
     assert_eq!(calls.len(), 3);

@@ -116,6 +116,7 @@ pub struct QuotaWindow {
     unit: String,
     runs_out_at: Option<SystemTime>,
     runs_out: Option<f64>,
+    outlasts: f64,
     window_span: Option<Duration>,
     pool: String,
     /// The vendor refused further use of this window until it resets.
@@ -212,6 +213,7 @@ impl QuotaWindow {
             unit: String::new(),
             runs_out_at: None,
             runs_out: None,
+            outlasts: 0.0,
             window_span: None,
             pool: String::new(),
             held: false,
@@ -288,6 +290,13 @@ impl QuotaWindow {
         self
     }
 
+    /// Sets how much of what remains outlasts the reset, in the provider's unit.
+    #[must_use]
+    pub fn with_outlasts(mut self, outlasts: f64) -> Self {
+        self.outlasts = outlasts.max(0.0);
+        self
+    }
+
     /// Sets the known window length for routing and history.
     #[must_use]
     pub const fn with_window_span(mut self, span: Duration) -> Self {
@@ -330,6 +339,12 @@ impl QuotaWindow {
     #[must_use]
     pub const fn runs_out(&self) -> Option<f64> {
         self.runs_out
+    }
+
+    /// How much of what remains outlasts the reset, in the provider's unit.
+    #[must_use]
+    pub const fn outlasts(&self) -> f64 {
+        self.outlasts
     }
 
     /// Window length, when the vendor reports one.

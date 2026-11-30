@@ -995,6 +995,7 @@ QuotaWindow #[non_exhaustive] derives(Clone, Debug, PartialEq)
 QuotaWindow::const fn blocking (& self) -> bool
 QuotaWindow::const fn held (& self) -> bool
 QuotaWindow::const fn limit (& self) -> Option < u64 >
+QuotaWindow::const fn outlasts (& self) -> f64
 QuotaWindow::const fn provider_amount (& self) -> Option < f64 >
 QuotaWindow::const fn provider_limit (& self) -> Option < f64 >
 QuotaWindow::const fn resets_at (& self) -> Option < SystemTime >
@@ -1019,6 +1020,7 @@ QuotaWindow::fn unit (& self) -> & str
 QuotaWindow::fn with_display (mut self , display : impl Into < String >) -> Self
 QuotaWindow::fn with_excluded_models (mut self , models : Vec < String >) -> Self
 QuotaWindow::fn with_models (mut self , models : Vec < String >) -> Self
+QuotaWindow::fn with_outlasts (mut self , outlasts : f64) -> Self
 QuotaWindow::fn with_pool (mut self , pool : impl Into < String >) -> Self
 QuotaWindow::fn with_provider_count (mut self , amount : f64 , limit : f64 , unit : impl Into < String >) -> Self
 QuotaWindow::fn with_scope_model (mut self , model : impl Into < String >) -> Self
