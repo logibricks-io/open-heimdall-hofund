@@ -3112,17 +3112,13 @@ impl DispatchState {
                 Err(error) => {
                     let upstream_id = hop.member.route_id().to_owned();
                     let record_overflow = decision::context_overflow_memory(&error);
-                    let inferred = if self.resort.is_some() {
-                        None
-                    } else {
-                        decision::too_long_unsaid(
-                            &error,
-                            self.input_tokens,
-                            hop.context_window,
-                            &upstream_model,
-                            &upstream_id,
-                        )
-                    };
+                    let inferred = decision::too_long_unsaid(
+                        &error,
+                        self.input_tokens,
+                        hop.context_window,
+                        &upstream_model,
+                        &upstream_id,
+                    );
                     let error = inferred.unwrap_or(error);
                     if let Some(status) = error
                         .status()
