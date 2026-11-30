@@ -557,4 +557,6 @@ fn add_months(at: SystemTime, months: i64) -> Option<SystemTime> {
 }
 
 #[cfg(test)]
+mod d305_glm_search_tests;
+#[cfg(test)]
 mod tests;

@@ -1,8 +1,8 @@
 //! D-305: GLM Coding Plan search MCP behavior against a recording host.
 
+use crate::{glm_search, glm_search_endpoint};
 use hofund_kit_upstream::{TestHost, block_on};
 use hofund_plugin_api::{PlanQuery, PluginId};
-use hofund_plugin_plan_quota::{glm_search, glm_search_endpoint};
 use hofund_plugin_sdk::json::{Value, json};
 
 const KEY: &str = "sk-glm-test-key";
