@@ -1759,10 +1759,20 @@ async fn whole_raw(
     messages_base: Option<String>,
 ) -> Result<Completion, PluginError> {
     let bytes = collect(body).await?;
-    let bytes = crate::stream_off::whole_as_stream(codec, &bytes).unwrap_or(bytes);
     if let Some(error) = carried_error(&bytes, allocation_quota_rate) {
         return Err(account_off_stream(messages_base.as_deref(), error));
     }
+    if crate::stream_off::is_stream(&bytes) {
+        return raw(
+            BodyStream::from_bytes(bytes),
+            codec,
+            true,
+            allocation_quota_rate,
+            messages_base,
+        )
+        .await;
+    }
+    let bytes = crate::stream_off::whole_as_stream(codec, &bytes).unwrap_or(bytes);
     Ok(tag_codec(
         codec,
         Completion::Raw(BodyStream::from_bytes(bytes)),
@@ -2292,6 +2302,103 @@ mod tests {
 
     const LINE: &str =
         "x-anthropic-billing-header: cc_version=2.1.197; cc_entrypoint=cli; cch=abc;";
+
+    async fn d312_assert_whole_raw_error(codec: &dyn Codec, body: &[u8]) {
+        let expected = super::carried_error(body, false).expect("carried error");
+        let result = super::whole_raw(
+            hofund_plugin_api::BodyStream::from_bytes(body.to_vec()),
+            codec,
+            false,
+            None,
+        )
+        .await;
+        let error = match result {
+            Err(error) => error,
+            Ok(_) => panic!("error envelope became a stream"),
+        };
+        assert_eq!(error.status(), expected.status());
+    }
+
+    #[tokio::test]
+    async fn d312_sdk_generative_error_is_checked_before_streaming() {
+        d312_assert_whole_raw_error(
+            &GenerativeLanguage,
+            br#"{"error":{"code":503,"message":"unavailable","status":"UNAVAILABLE"}}"#,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn d312_sdk_messages_error_is_checked_before_streaming() {
+        d312_assert_whole_raw_error(
+            &AnthropicMessages,
+            br#"{"id":"msg","type":"message","role":"assistant","model":"demo","content":[],"error":{"message":"invalid request","type":"invalid_request_error"}}"#,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn d312_sdk_responses_error_is_checked_before_streaming() {
+        d312_assert_whole_raw_error(
+            &OpenAiResponses,
+            br#"{"id":"resp","object":"response","status":"failed","model":"demo","output":[],"error":{"code":"server_error","message":"upstream failed"}}"#,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn d312_sdk_empty_chat_choices_error_is_checked_before_streaming() {
+        d312_assert_whole_raw_error(
+            &OpenAiChat,
+            br#"{"id":"chatcmpl","object":"chat.completion","model":"demo","choices":[],"error":{"message":"upstream failed","type":"server_error"}}"#,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn d312_sdk_normal_whole_reply_still_becomes_a_stream() {
+        let completion = super::whole_raw(
+            hofund_plugin_api::BodyStream::from_bytes(
+                br#"{"id":"chatcmpl","object":"chat.completion","model":"demo","choices":[{"index":0,"message":{"role":"assistant","content":"pong"},"finish_reason":"stop"}]}"#.as_slice(),
+            ),
+            &OpenAiChat,
+            false,
+            None,
+        )
+        .await
+        .expect("normal reply");
+        let hofund_plugin_api::Completion::Raw(mut body) = completion.peel() else {
+            panic!("expected raw stream");
+        };
+        let mut bytes = Vec::new();
+        while let Some(chunk) = body.next_chunk().await {
+            bytes.extend_from_slice(&chunk.expect("chunk"));
+        }
+        let events = OpenAiChat.decode_stream(&bytes).expect("Chat stream");
+        assert!(
+            events.iter().any(
+                |event| matches!(event, StreamEvent::TextDelta(delta) if delta.text == "pong")
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn d312_sdk_unlabelled_event_body_uses_failure_peek() {
+        let result = super::whole_raw(
+            hofund_plugin_api::BodyStream::from_bytes(
+                b"data: {\"error\":{\"message\":\"upstream failed\",\"type\":\"server_error\"}}\n\n".as_slice(),
+            ),
+            &OpenAiChat,
+            false,
+            None,
+        )
+        .await;
+        let error = match result {
+            Err(error) => error,
+            Ok(_) => panic!("event error became a successful stream"),
+        };
+        assert_eq!(error.status(), Some(502));
+    }
 
     #[test]
     fn d262_unchanged_rewrite_keeps_encoded_bytes() {

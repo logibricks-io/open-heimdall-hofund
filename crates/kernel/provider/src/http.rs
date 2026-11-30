@@ -1017,6 +1017,12 @@ pub(crate) async fn raw_completion(
     let whole_metadata =
         asked_whole.then(|| (response.status().as_u16(), response.headers().clone()));
     let bytes = response.bytes().await.map_err(map_body)?;
+    if whole_metadata.is_some()
+        && let Some(error) =
+            hofund_plugin_sdk::transport::carried_error(&bytes, allocation_quota_rate)
+    {
+        return Err(ProviderError::from_plugin(error));
+    }
     let bytes = if let Some((status, headers)) = whole_metadata {
         check_whole_response(status, &headers, &bytes)?;
         crate::stream_off::whole_as_stream(codec, &bytes)

@@ -280,6 +280,89 @@ async fn d312_default_still_streams_and_unary_calls_stay_unary() {
 }
 
 #[tokio::test]
+async fn d312_native_whole_error_envelopes_fail_before_reconstruction() {
+    let cases = [
+        (
+            "generative-language",
+            "/v1beta/models/demo:generateContent",
+            json!({"error": {"code": 503, "message": "unavailable", "status": "UNAVAILABLE"}}),
+        ),
+        (
+            "anthropic-messages",
+            "/v1/messages",
+            json!({
+                "id": "msg",
+                "type": "message",
+                "role": "assistant",
+                "model": "demo",
+                "content": [],
+                "error": {"message": "invalid request", "type": "invalid_request_error"}
+            }),
+        ),
+        (
+            "openai-responses",
+            "/v1/responses",
+            json!({
+                "id": "resp",
+                "object": "response",
+                "status": "failed",
+                "model": "demo",
+                "output": [],
+                "error": {"code": "server_error", "message": "upstream failed"}
+            }),
+        ),
+        (
+            "openai-chat",
+            "/v1/chat/completions",
+            json!({
+                "id": "chatcmpl",
+                "object": "chat.completion",
+                "model": "demo",
+                "choices": [],
+                "error": {"message": "upstream failed", "type": "server_error"}
+            }),
+        ),
+    ];
+    for (protocol, request_path, body) in cases {
+        let bytes = serde_json::to_vec(&body).expect("error JSON");
+        let expected = hofund_plugin_sdk::transport::carried_error(&bytes, false)
+            .expect("carried error")
+            .status();
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(request_path))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut endpoint = Endpoint::new("whole", format!("{}/v1", server.uri()));
+        endpoint.stream_off = true;
+        let provider: Arc<dyn Provider> = match protocol {
+            "openai-chat" => {
+                Arc::new(OpenAiCompat::new(OpenAiProtocol::Chat, endpoint).expect("Chat adapter"))
+            }
+            "openai-responses" => Arc::new(
+                OpenAiCompat::new(OpenAiProtocol::Responses, endpoint).expect("Responses adapter"),
+            ),
+            "anthropic-messages" => {
+                endpoint.base_url = server.uri();
+                Arc::new(Anthropic::new(endpoint).expect("Messages adapter"))
+            }
+            "generative-language" => {
+                endpoint.base_url = format!("{}/v1beta", server.uri());
+                Arc::new(Generative::new(endpoint).expect("Generative adapter"))
+            }
+            _ => unreachable!(),
+        };
+        let error = match provider.execute(request(true), protocol).await {
+            Err(error) => error,
+            Ok(_) => panic!("{protocol} error envelope became a stream"),
+        };
+        assert_eq!(error.status, expected, "{protocol}");
+    }
+}
+
+#[tokio::test]
 async fn d312_non_api_success_is_refused_and_already_streamed_body_passes_through() {
     for (content_type, body) in [
         ("text/html", "<html>not a reply</html>"),
