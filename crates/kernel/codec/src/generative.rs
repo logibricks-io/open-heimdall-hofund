@@ -85,6 +85,30 @@ impl Codec for GenerativeLanguage {
         encode_response(response)
     }
 
+    fn encode_response_for(
+        &self,
+        request: &Request,
+        response: &Response,
+    ) -> Result<Vec<u8>, CodecError> {
+        let include_thoughts = request
+            .params
+            .extensions
+            .get("thinkingConfig")
+            .and_then(Value::as_object)
+            .and_then(|config| config.get("includeThoughts"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if include_thoughts {
+            return encode_response(response);
+        }
+        let mut response = response.clone();
+        response
+            .message
+            .content
+            .retain(|part| !matches!(part, ContentPart::Thinking(_)));
+        encode_response(&response)
+    }
+
     fn encode_stream(&self, events: &[StreamEvent]) -> Result<Vec<u8>, CodecError> {
         let mut encoder = Encoder::default();
         let mut out = Vec::new();

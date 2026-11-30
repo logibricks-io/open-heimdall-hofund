@@ -1223,6 +1223,16 @@ fn decode_usage(mut object: Object) -> Result<Usage, CodecError> {
     let output_tokens = take_u64(&mut object, "output_tokens")?;
     let cache_read_tokens = take_u64(&mut object, "cache_read_input_tokens")?;
     let reported_write = take_u64(&mut object, "cache_creation_input_tokens")?;
+    let reasoning_tokens = match take_object(&mut object, "output_tokens_details")? {
+        Some(mut details) => {
+            let reasoning = take_u64(&mut details, "thinking_tokens")?;
+            if !details.is_empty() {
+                object.insert("output_tokens_details".to_owned(), Value::Object(details));
+            }
+            reasoning
+        }
+        None => None,
+    };
     let (five_minute, one_hour) = match take_object(&mut object, "cache_creation")? {
         Some(mut creation) => (
             take_u64(&mut creation, "ephemeral_5m_input_tokens")?,
@@ -1240,7 +1250,7 @@ fn decode_usage(mut object: Object) -> Result<Usage, CodecError> {
         cache_write_tokens,
         cache_write_5m_tokens,
         cache_write_1h_tokens,
-        reasoning_tokens: None,
+        reasoning_tokens,
         advisor_calls: crate::advisor::calls_from(&mut object),
         extensions: Extensions::from_map(object),
     })
@@ -1268,6 +1278,16 @@ fn encode_usage(usage: &Usage) -> Value {
         creation.insert("ephemeral_5m_input_tokens".to_owned(), Value::from(five));
         creation.insert("ephemeral_1h_input_tokens".to_owned(), Value::from(hour));
         object.insert("cache_creation".to_owned(), Value::Object(creation));
+    }
+    if let Some(reasoning) = usage.reasoning_tokens {
+        let mut details = usage
+            .extensions
+            .get("output_tokens_details")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        details.insert("thinking_tokens".to_owned(), Value::from(reasoning));
+        object.insert("output_tokens_details".to_owned(), Value::Object(details));
     }
     usage.extensions.merge_into(&mut object);
     Value::Object(object)
