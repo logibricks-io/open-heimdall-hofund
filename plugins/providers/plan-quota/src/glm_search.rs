@@ -482,10 +482,9 @@ fn decode_entity(entity: &str) -> Option<String> {
                 .or_else(|| entity.strip_prefix("#X"))
             {
                 (digits, 16)
-            } else if let Some(digits) = entity.strip_prefix('#') {
-                (digits, 10)
             } else {
-                return None;
+                let digits = entity.strip_prefix('#')?;
+                (digits, 10)
             };
             if digits.is_empty() {
                 return None;
