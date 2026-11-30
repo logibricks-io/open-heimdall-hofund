@@ -114,6 +114,15 @@ impl Codec for GenerativeLanguage {
         encode_error(status, message)
     }
 
+    fn terminal_error_body(
+        &self,
+        body: &[u8],
+        retry_after: std::time::Duration,
+        _resets_at: i64,
+    ) -> crate::TerminalErrorBody {
+        generative_terminal_error(body, retry_after)
+    }
+
     fn encode_stream_error(&self, status: u16, message: &str) -> Vec<u8> {
         crate::sse::data_frame(&self.encode_error(status, message))
     }
@@ -1112,6 +1121,46 @@ fn encode_error(status: u16, message: &str) -> Vec<u8> {
         b"{\"error\":{\"code\":500,\"message\":\"request failed\",\"status\":\"INTERNAL\"}}"
             .to_vec()
     })
+}
+
+fn generative_terminal_error(
+    body: &[u8],
+    retry_after: std::time::Duration,
+) -> crate::TerminalErrorBody {
+    let unchanged = || crate::TerminalErrorBody {
+        body: body.to_vec(),
+        promo_message: None,
+    };
+    let Ok(Value::Object(mut top)) = serde_json::from_slice::<Value>(body) else {
+        return unchanged();
+    };
+    let Some(Value::Object(error)) = top.get_mut("error") else {
+        return unchanged();
+    };
+    const RETRY_INFO: &str = "type.googleapis.com/google.rpc.RetryInfo";
+    let mut details = match error.remove("details") {
+        Some(Value::Array(details)) => details,
+        _ => Vec::new(),
+    };
+    if details
+        .iter()
+        .any(|detail| detail.get("@type").and_then(Value::as_str) == Some(RETRY_INFO))
+    {
+        return unchanged();
+    }
+    details.push(serde_json::json!({
+        "@type": RETRY_INFO,
+        "retryDelay": format!("{}s", retry_after.as_secs()),
+    }));
+    error.insert("details".to_owned(), Value::Array(details));
+    let Ok(mut rewritten) = serde_json::to_vec(&top) else {
+        return unchanged();
+    };
+    rewritten.push(b'\n');
+    crate::TerminalErrorBody {
+        body: rewritten,
+        promo_message: None,
+    }
 }
 
 fn unsupported(message: impl Into<String>) -> CodecError {

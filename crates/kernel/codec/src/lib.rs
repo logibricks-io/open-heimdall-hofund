@@ -55,6 +55,14 @@ pub use session::{
 
 use hofund_ir::{Request, Response, StreamEvent};
 
+/// A final error body rewritten so a client ends its turn instead of sleeping.
+pub struct TerminalErrorBody {
+    /// The complete JSON body, or the original bytes when no rewrite applies.
+    pub body: Vec<u8>,
+    /// A visible-ASCII message for a Responses client's usage-limit notice.
+    pub promo_message: Option<String>,
+}
+
 /// One protocol's encode and decode functions.
 ///
 /// Implementations borrow nothing from the caller. Streaming decode is stateful
@@ -269,6 +277,24 @@ pub trait Codec: Send + Sync {
         .unwrap_or_else(|_| {
             b"{\"error\":{\"type\":\"api_error\",\"message\":\"request failed\"}}".to_vec()
         })
+    }
+
+    /// Rewrites a final 429 whose retry wait is more than five minutes.
+    ///
+    /// The default leaves the body unchanged. Protocols with a terminal quota
+    /// shape override this hook. `resets_at` is the Unix deadline derived from
+    /// `retry_after` and the response clock.
+    fn terminal_error_body(
+        &self,
+        body: &[u8],
+        retry_after: std::time::Duration,
+        resets_at: i64,
+    ) -> TerminalErrorBody {
+        let _ = (retry_after, resets_at);
+        TerminalErrorBody {
+            body: body.to_vec(),
+            promo_message: None,
+        }
     }
 
     /// Encodes an input-token count.

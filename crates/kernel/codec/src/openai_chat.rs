@@ -100,6 +100,15 @@ impl Codec for OpenAiChat {
         encode_error(status, message)
     }
 
+    fn terminal_error_body(
+        &self,
+        body: &[u8],
+        retry_after: std::time::Duration,
+        resets_at: i64,
+    ) -> crate::TerminalErrorBody {
+        openai_terminal_error(body, retry_after, resets_at, false)
+    }
+
     fn encode_stream_error(&self, status: u16, message: &str) -> Vec<u8> {
         crate::sse::data_frame(&self.encode_error(status, message))
     }
@@ -2069,4 +2078,100 @@ pub(crate) fn openai_error_body(status: u16, message: &str) -> Vec<u8> {
     .unwrap_or_else(|_| {
         b"{\"error\":{\"message\":\"request failed\",\"type\":\"api_error\"}}".to_vec()
     })
+}
+
+pub(crate) fn openai_terminal_error(
+    body: &[u8],
+    retry_after: std::time::Duration,
+    resets_at: i64,
+    responses: bool,
+) -> crate::TerminalErrorBody {
+    let unchanged = || crate::TerminalErrorBody {
+        body: body.to_vec(),
+        promo_message: None,
+    };
+    let Ok(Value::Object(mut top)) = serde_json::from_slice::<Value>(body) else {
+        return unchanged();
+    };
+    let Some(Value::Object(error)) = top.get_mut("error") else {
+        return unchanged();
+    };
+    if responses
+        && error
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|kind| matches!(kind, "usage_limit_reached" | "usage_not_included"))
+    {
+        return unchanged();
+    }
+    if responses {
+        error.insert(
+            "type".to_owned(),
+            Value::String("usage_limit_reached".to_owned()),
+        );
+        error.insert("resets_at".to_owned(), Value::from(resets_at));
+        error.insert(
+            "resets_in_seconds".to_owned(),
+            Value::from(retry_after.as_secs()),
+        );
+        if !error.get("plan_type").is_some_and(Value::is_string) {
+            error.remove("plan_type");
+        }
+    }
+    if !matches!(error.get("code"), Some(Value::String(code)) if !code.is_empty()) {
+        error.insert(
+            "code".to_owned(),
+            Value::String("insufficient_quota".to_owned()),
+        );
+    }
+    let promo_message = responses
+        .then(|| error.get("message").and_then(Value::as_str))
+        .flatten()
+        .and_then(promo_words);
+    let Ok(mut rewritten) = serde_json::to_vec(&top) else {
+        return unchanged();
+    };
+    rewritten.push(b'\n');
+    crate::TerminalErrorBody {
+        body: rewritten,
+        promo_message,
+    }
+}
+
+fn promo_words(message: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut space = false;
+    for mut character in message.chars() {
+        match character {
+            '—' | '–' | '−' => character = '-',
+            '‘' | '’' => character = '\'',
+            '“' | '”' => character = '"',
+            '…' => {
+                out.push_str("...");
+                space = false;
+                continue;
+            }
+            _ => {}
+        }
+        if character.is_whitespace() {
+            if !space && !out.is_empty() {
+                out.push(' ');
+            }
+            space = true;
+            continue;
+        }
+        if !('!'..='~').contains(&character) {
+            continue;
+        }
+        space = false;
+        out.push(character);
+    }
+    if out.len() > 600 {
+        out.truncate(600);
+        if let Some(space) = out.rfind(' ').filter(|space| *space > 300) {
+            out.truncate(space);
+        }
+    }
+    let trimmed = out.trim_end_matches([' ', '.', ',', ';', ':']).to_owned();
+    (!trimmed.is_empty()).then_some(trimmed)
 }

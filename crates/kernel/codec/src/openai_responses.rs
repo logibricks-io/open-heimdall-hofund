@@ -121,6 +121,15 @@ impl Codec for OpenAiResponses {
         openai_error_body(status, message)
     }
 
+    fn terminal_error_body(
+        &self,
+        body: &[u8],
+        retry_after: std::time::Duration,
+        resets_at: i64,
+    ) -> crate::TerminalErrorBody {
+        crate::openai_chat::openai_terminal_error(body, retry_after, resets_at, true)
+    }
+
     fn model_paths(&self) -> &'static [&'static [&'static str]] {
         &[&["model"], &["response", "model"]]
     }
