@@ -38,7 +38,7 @@ pub(crate) async fn read(
 ) -> Result<Vec<PlanCard>, PluginError> {
     if let Some(url) = key_usage_url(query) {
         let result = read_key_usage(query, host, &url).await;
-        let can_fallback = !query.session_token().trim().is_empty() && !query.has_sibling_keys();
+        let can_fallback = !query.session_token().trim().is_empty() && !query.has_shared_plan();
         match result {
             Ok(usage) if !usage.partial || !can_fallback => return key_cards(query, usage),
             Err(error) if !can_fallback => {

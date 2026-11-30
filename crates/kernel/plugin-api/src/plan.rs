@@ -20,6 +20,7 @@ pub struct PlanQuery {
     plan_url: String,
     now: SystemTime,
     sibling_keys: bool,
+    shared_plan: bool,
 }
 
 impl PlanQuery {
@@ -37,6 +38,7 @@ impl PlanQuery {
             plan_url: String::new(),
             now: SystemTime::now(),
             sibling_keys: false,
+            shared_plan: false,
         }
     }
 
@@ -55,10 +57,17 @@ impl PlanQuery {
         self
     }
 
-    /// Marks whether other enabled keys share the provider's platform session.
+    /// Marks whether the provider has other enabled keys.
     #[must_use]
     pub const fn with_sibling_keys(mut self, sibling_keys: bool) -> Self {
         self.sibling_keys = sibling_keys;
+        self
+    }
+
+    /// Marks whether another enabled key uses the same plan endpoints.
+    #[must_use]
+    pub const fn with_shared_plan(mut self, shared_plan: bool) -> Self {
+        self.shared_plan = shared_plan;
         self
     }
 
@@ -118,10 +127,16 @@ impl PlanQuery {
         &self.session_token
     }
 
-    /// Whether other enabled keys share the provider's platform session.
+    /// Whether the provider has other enabled keys.
     #[must_use]
     pub const fn has_sibling_keys(&self) -> bool {
         self.sibling_keys
+    }
+
+    /// Whether another enabled key uses the same plan endpoints.
+    #[must_use]
+    pub const fn has_shared_plan(&self) -> bool {
+        self.shared_plan
     }
 
     /// Optional team organization id.

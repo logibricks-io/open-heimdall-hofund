@@ -835,14 +835,23 @@ fn d308_step_plan_session_fallback_never_crosses_key_accounts() {
         assert_eq!(cards[0].windows().len(), 1);
 
         mode.store(0, std::sync::atomic::Ordering::SeqCst);
-        let error = read_source(
+        let cards = read_source(
             &reader,
             &query.clone().with_sibling_keys(true),
             &host,
             source.clone(),
         )
         .await
-        .expect_err("another key cannot use the session account");
+        .expect("the only key on this plan may use its saved session");
+        assert_eq!(cards[0].plan(), "Session-Plan");
+        let error = read_source(
+            &reader,
+            &query.clone().with_sibling_keys(true).with_shared_plan(true),
+            &host,
+            source.clone(),
+        )
+        .await
+        .expect_err("another key on the same plan cannot use the session account");
         assert_eq!(error.status(), Some(404));
         assert_eq!(
             error.to_string(),

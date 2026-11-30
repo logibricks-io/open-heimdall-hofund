@@ -777,9 +777,11 @@ PlanCard::fn with_user (mut self , user : impl Into < String >) -> Self
 PlanCard::fn with_windows (mut self , windows : Vec < PlanWindow >) -> Self
 PlanQuery
 PlanQuery #[non_exhaustive] derives(Clone, Debug, PartialEq, Eq)
+PlanQuery::const fn has_shared_plan (& self) -> bool
 PlanQuery::const fn has_sibling_keys (& self) -> bool
 PlanQuery::const fn now (& self) -> SystemTime
 PlanQuery::const fn with_now (mut self , now : SystemTime) -> Self
+PlanQuery::const fn with_shared_plan (mut self , shared_plan : bool) -> Self
 PlanQuery::const fn with_sibling_keys (mut self , sibling_keys : bool) -> Self
 PlanQuery::fn access_key_id (& self) -> & str
 PlanQuery::fn api_key (& self) -> & str
