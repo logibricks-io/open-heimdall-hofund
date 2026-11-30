@@ -654,6 +654,7 @@ pub(crate) struct Sent<'a> {
     asked_whole: bool,
     cross_protocol: bool,
     codec: &'a dyn Codec,
+    target_protocol: String,
     allocation_quota_rate: bool,
 }
 
@@ -702,14 +703,13 @@ impl Sent<'_> {
                 .decode_response(&bytes)
                 .map_err(|error| ProviderError::decode(error.to_string()))?;
             hofund_codec::service_tier::retain_response_tier(&mut decoded);
-            let events =
-                crate::stream_off::response_events(decoded)
-                    .into_iter()
-                    .map(|mut event| {
-                        event.strip_extensions();
-                        hofund_codec::service_tier::retain_served_tier(&mut event);
-                        Ok(event)
-                    });
+            let events = crate::stream_off::response_events(decoded, &self.target_protocol)
+                .into_iter()
+                .map(|mut event| {
+                    event.strip_extensions();
+                    hofund_codec::service_tier::retain_served_tier(&mut event);
+                    Ok(event)
+                });
             return Ok(tag_codec(
                 self.codec,
                 Completion::Stream(Box::pin(futures_util::stream::iter(events))),
@@ -926,6 +926,7 @@ async fn send<'a>(
         asked_whole,
         cross_protocol,
         codec,
+        target_protocol: inbound_protocol.to_owned(),
         allocation_quota_rate: upstream.allocation_quota_rate,
     })
 }

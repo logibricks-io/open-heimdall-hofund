@@ -6,7 +6,7 @@ use hofund_ir::{
     MessageStop, Response, StreamEvent, TextDelta, ThinkingDelta, ToolArgumentsDelta,
 };
 
-pub(crate) fn response_events(response: Response) -> Vec<StreamEvent> {
+pub(crate) fn response_events(response: Response, encoder_protocol: &str) -> Vec<StreamEvent> {
     let mut events = Vec::new();
     let initial_usage = response.usage.clone().map(|mut usage| {
         usage.output_tokens = Some(0);
@@ -18,15 +18,30 @@ pub(crate) fn response_events(response: Response) -> Vec<StreamEvent> {
         usage: initial_usage,
         extensions: response.extensions,
     }));
-    let mut next_block_index = 2_u32;
+    let messages = encoder_protocol == "anthropic-messages";
+    let mut message_index = 0_u32;
+    let mut tool_index = 2_u32;
     for part in response.message.content {
-        let index = match &part {
-            ContentPart::Text(_) => 0,
-            ContentPart::Thinking(_) => 1,
-            _ => {
-                let index = next_block_index;
-                next_block_index = next_block_index.saturating_add(1);
-                index
+        if matches!(
+            part,
+            ContentPart::Image(_) | ContentPart::ToolResult(_) | ContentPart::Unknown(_)
+        ) {
+            continue;
+        }
+        let index = if messages {
+            let index = message_index;
+            message_index = message_index.saturating_add(1);
+            index
+        } else {
+            match &part {
+                ContentPart::Text(_) => 0,
+                ContentPart::Thinking(_) => 1,
+                ContentPart::ToolCall(_) => {
+                    let index = tool_index;
+                    tool_index = tool_index.saturating_add(1);
+                    index
+                }
+                _ => unreachable!(),
             }
         };
         let (block, extensions) = match &part {
@@ -45,24 +60,7 @@ pub(crate) fn response_events(response: Response) -> Vec<StreamEvent> {
                 },
                 part.extensions.clone(),
             ),
-            ContentPart::Image(part) => (
-                BlockStart::Unknown {
-                    kind: "image".to_owned(),
-                },
-                part.extensions.clone(),
-            ),
-            ContentPart::ToolResult(part) => (
-                BlockStart::Unknown {
-                    kind: "tool_result".to_owned(),
-                },
-                part.extensions.clone(),
-            ),
-            ContentPart::Unknown(part) => (
-                BlockStart::Unknown {
-                    kind: part.kind.clone(),
-                },
-                part.extensions.clone(),
-            ),
+            _ => unreachable!(),
         };
         events.push(StreamEvent::ContentBlockStart(ContentBlockStart {
             index,
@@ -100,7 +98,7 @@ pub(crate) fn response_events(response: Response) -> Vec<StreamEvent> {
                     extensions: part.extensions,
                 }));
             }
-            ContentPart::Image(_) | ContentPart::ToolResult(_) | ContentPart::Unknown(_) => {}
+            _ => unreachable!(),
         }
         events.push(StreamEvent::ContentBlockStop(ContentBlockStop {
             index,
@@ -130,7 +128,9 @@ pub(crate) fn whole_as_stream(codec: &dyn Codec, bytes: &[u8]) -> Option<Vec<u8>
         return generative_stream(trimmed);
     }
     let response = codec.decode_response(trimmed).ok()?;
-    codec.encode_stream(&response_events(response)).ok()
+    codec
+        .encode_stream(&response_events(response, codec.id()))
+        .ok()
 }
 
 fn generative_stream(bytes: &[u8]) -> Option<Vec<u8>> {
