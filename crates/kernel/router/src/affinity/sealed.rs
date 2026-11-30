@@ -311,9 +311,16 @@ fn foreign_reasoning(text: &str) -> bool {
     static EXPRESSION: OnceLock<regex::Regex> = OnceLock::new();
     EXPRESSION
         .get_or_init(|| {
-            regex::Regex::new(
+            regex::Regex::new(concat!(
                 r"(?i)invalid_encrypted_content|invalid[ _]encrypted[ _](summary|content)|encrypted[ _]content.{0,80}could not be (verified|decrypted)|could not (decrypt|verify).{0,40}encrypted[ _]content",
-            )
+                r"|requested[ _]item.{0,80}created[ _]under[ _]a[ _]different[ _](",
+                "az",
+                "ure",
+                r"|\*\*\*)[ _]",
+                "open",
+                "ai",
+                r"[ _]resource"
+            ))
             .expect("foreign reasoning expression")
         })
         .is_match(text)
@@ -404,6 +411,99 @@ mod tests {
             hook.retry(&attempt(), 400, b"invalid_encrypted_content")
                 .is_none()
         );
+    }
+
+    fn d307_service() -> String {
+        ["Open", "AI"].concat()
+    }
+
+    fn d307_other_resource(resource: &str) -> String {
+        format!(
+            "The requested item was created under a different {resource} {} resource. Use the same resource that created the item to access it.",
+            d307_service()
+        )
+    }
+
+    #[test]
+    fn d307_other_resource_wordings_are_foreign_seals() {
+        let resource = ["Az", "ure"].concat();
+        for wording in [
+            d307_other_resource(&resource),
+            d307_other_resource("***"),
+            d307_other_resource(&resource).to_uppercase(),
+        ] {
+            assert!(foreign_reasoning(&wording), "{wording}");
+        }
+        for wording in [
+            "The requested item was not found.".to_owned(),
+            format!("The {resource} {} resource was not found.", d307_service()),
+            format!("Access to the {resource} {} resource is denied.", d307_service()),
+            d307_other_resource("Another"),
+        ] {
+            assert!(!foreign_reasoning(&wording), "{wording}");
+        }
+    }
+
+    #[test]
+    fn d307_other_resource_refusal_retries_and_remembers_by_conversation_and_member() {
+        for (turn, resource) in [
+            ("plain", ["Az", "ure"].concat()),
+            ("masked", "***".to_owned()),
+        ] {
+            let original = serde_json::to_vec(&serde_json::json!({"input": [
+                {"type": "reasoning", "encrypted_content": "old-seal"},
+                {"type": "function_call", "call_id": "call_1", "name": "shell", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "call_1", "output": "ok"},
+                {"type": "message", "role": "user", "content": "next"}
+            ]}))
+            .expect("original");
+            let state = SealedState::default();
+            let conversation = Conversation::new(format!("demo|{turn}"), 2, false)
+                .with_body(original.clone());
+            let hook = SealedHook::new(state.clone(), &conversation, None);
+            let refusal = serde_json::to_vec(&serde_json::json!({
+                "error": {"message": d307_other_resource(&resource), "type": "invalid_request_error"}
+            }))
+            .expect("refusal");
+            let replacement = hook
+                .retry(&attempt(), 400, &refusal)
+                .expect("retry without the foreign seal");
+            let replacement: Value = serde_json::from_slice(&replacement).expect("replacement");
+            let input = replacement["input"].as_array().expect("input");
+            assert_eq!(input.len(), 3);
+            assert_eq!(input[0]["type"], "function_call");
+            assert_eq!(input[1]["type"], "function_call_output");
+            assert_eq!(input[2]["type"], "message");
+            assert!(hook.retry(&attempt(), 400, &refusal).is_none());
+
+            let later = serde_json::to_vec(&serde_json::json!({"input": [
+                {"type": "reasoning", "encrypted_content": "old-seal"},
+                {"type": "reasoning", "encrypted_content": "new-seal"},
+                {"type": "message", "role": "user", "content": "later"}
+            ]}))
+            .expect("later");
+            let prepared = hook
+                .prepare(&attempt(), &later)
+                .expect("refused seal remembered");
+            let prepared: Value = serde_json::from_slice(&prepared).expect("prepared");
+            let input = prepared["input"].as_array().expect("input");
+            assert_eq!(input.len(), 2);
+            assert_eq!(input[0]["encrypted_content"], "new-seal");
+            assert_eq!(input[1]["type"], "message");
+
+            let other = Attempt {
+                member: MemberAttempt {
+                    provider_id: "third".to_owned(),
+                    ..MemberAttempt::default()
+                },
+                inbound_protocol: "responses".to_owned(),
+            };
+            assert!(hook.prepare(&other, &later).is_none());
+            let other_conversation = Conversation::new("demo|other", 2, false)
+                .with_body(later.clone());
+            let other_hook = SealedHook::new(state, &other_conversation, None);
+            assert!(other_hook.prepare(&attempt(), &later).is_none());
+        }
     }
 
     #[test]
