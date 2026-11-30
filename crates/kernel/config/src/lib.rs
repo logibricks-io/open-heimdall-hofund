@@ -440,6 +440,10 @@ pub struct Provider {
     pub headers: BTreeMap<String, String>,
     /// Client request header names copied from each agent call.
     pub pass_headers: Vec<String>,
+    /// Ask for a whole upstream reply and reconstruct a requested client stream.
+    ///
+    /// Only kernel-built keyed providers honor this setting.
+    pub stream_off: bool,
     /// Output cap used when the client omits `max_tokens`.
     ///
     /// A route member can override this. Absent leaves the cap to a quirk
@@ -1096,6 +1100,7 @@ impl fmt::Debug for Provider {
             .field("at_once", &self.at_once)
             .field("quirks", &self.quirks)
             .field("headers", &RedactedPairs(&self.headers))
+            .field("stream_off", &self.stream_off)
             .field("max_output_tokens", &self.max_output_tokens)
             .field("free", &self.free)
             .field("patience", &self.patience)
@@ -1391,6 +1396,7 @@ fn validate(raw: RawFile) -> Result<Config, ConfigError> {
             quirks: provider.quirks,
             headers: provider.headers,
             pass_headers,
+            stream_off: provider.stream_off,
             max_output_tokens: provider.max_output_tokens,
             free: provider.free,
             fallback,
@@ -2600,6 +2606,8 @@ struct RawProvider {
     #[serde(default)]
     pass_headers: Vec<String>,
     #[serde(default)]
+    stream_off: bool,
+    #[serde(default)]
     max_output_tokens: Option<u64>,
     #[serde(default)]
     free: bool,
@@ -2688,6 +2696,7 @@ impl fmt::Debug for RawProvider {
             .field("agent_accounts", &self.agent_accounts)
             .field("quirks", &self.quirks)
             .field("headers", &RedactedPairs(&self.headers))
+            .field("stream_off", &self.stream_off)
             .field("max_output_tokens", &self.max_output_tokens)
             .field("free", &self.free)
             .field("options", &self.options)
@@ -4450,6 +4459,29 @@ weight = 2
              [providers.agent_accounts]\n\" \" = \"one\"\n",
         );
         assert!(empty_agent.is_err(), "an agent id is required");
+    }
+
+    #[test]
+    fn d312_stream_off_loads_for_a_keyed_provider_and_defaults_off() {
+        let plain = load(
+            "[[providers]]\nid = \"plain\"\nprotocol = \"openai-chat\"\nbase_url = \"http://127.0.0.1:9/v1\"\napi_key = \"key\"\n",
+        )
+        .expect("default provider");
+        assert!(
+            format!("{:?}", plain.providers[0]).contains("stream_off: false"),
+            "{:?}",
+            plain.providers[0]
+        );
+
+        let whole = load(
+            "[[providers]]\nid = \"whole\"\nprotocol = \"generative-language\"\nbase_url = \"http://127.0.0.1:9/v1beta\"\napi_key = \"key\"\nstream_off = true\n",
+        )
+        .expect("stream_off provider");
+        assert!(
+            format!("{:?}", whole.providers[0]).contains("stream_off: true"),
+            "{:?}",
+            whole.providers[0]
+        );
     }
 
     #[test]

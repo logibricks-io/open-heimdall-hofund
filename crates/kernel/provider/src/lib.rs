@@ -19,6 +19,7 @@ pub mod pass_headers;
 mod probe;
 mod realtime;
 mod stream;
+mod stream_off;
 mod wire;
 
 pub use anthropic::Anthropic;

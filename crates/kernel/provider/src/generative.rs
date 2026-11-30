@@ -118,7 +118,8 @@ impl Provider for Generative {
         request: Request,
         inbound_protocol: &str,
     ) -> Result<Completion, ProviderError> {
-        let url = self.url_for(&request.model, request.stream)?;
+        let upstream_stream = request.stream && !self.upstream.stream_off;
+        let url = self.url_for(&request.model, upstream_stream)?;
         http::execute_at(
             &self.upstream,
             &url,

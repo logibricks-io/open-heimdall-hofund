@@ -20,6 +20,7 @@ use crate::config_ops::ConfigOps;
 use crate::control_presets::option_keys_for;
 use crate::control_provider_summary::summarize_provider;
 use crate::models::ModelsHost;
+use crate::plugin_for;
 
 pub(crate) async fn create_provider(
     ops: &Arc<ConfigOps>,
@@ -98,17 +99,28 @@ pub(crate) async fn patch_provider(
         validate_provider_base_url(url).map_err(config_failure)?;
     }
     let current = ops.get().await?;
-    if !load(&current.text)
-        .map_err(config_failure)?
+    let pre_config = load(&current.text).map_err(config_failure)?;
+    let Some(provider) = pre_config
         .providers
         .iter()
-        .any(|provider| provider.id == id)
-    {
+        .find(|provider| provider.id == id)
+    else {
         return Err(not_found(id));
+    };
+    if request.stream_off == Some(true) {
+        let planned = models
+            .planned(provider)
+            .map_err(|error| internal(error.to_string()))?;
+        let kind = plugin_for(provider, &planned, registry);
+        if !registry.is_kernel_factory(&kind) {
+            return Err(unprocessable(
+                "stream_off",
+                "external provider plugins do not take stream_off",
+            ));
+        }
     }
     let reseat = request.enabled == Some(false);
     let backup = current.text.clone();
-    let pre_config = load(&current.text).map_err(config_failure)?;
     let edited = edit_provider_patch(
         &current.text,
         id,
@@ -117,6 +129,7 @@ pub(crate) async fn patch_provider(
         request.family.as_ref().map(|family| family.as_deref()),
         request.base_url.as_deref(),
         request.fallback.as_deref(),
+        request.stream_off,
     )
     .map_err(config_failure)?;
     let applied = if reseat {

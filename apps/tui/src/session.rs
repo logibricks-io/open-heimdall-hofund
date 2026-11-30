@@ -630,6 +630,7 @@ pub async fn execute(client: &Client, intent: ControlIntent) -> SessionOutcome {
             listed,
             family,
             base_url,
+            stream_off,
         } => {
             let mut request = ProviderPatchRequest::default();
             request.version = API_VERSION;
@@ -638,6 +639,7 @@ pub async fn execute(client: &Client, intent: ControlIntent) -> SessionOutcome {
             request.family = family.map(Some);
             request.listed = listed;
             request.base_url = base_url;
+            request.stream_off = stream_off;
             patch_provider(client, &id, request).await
         }
         ControlIntent::DeleteProvider { id, revision } => {

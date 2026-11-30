@@ -95,6 +95,8 @@ pub struct Endpoint {
     pub pass_headers: Vec<String>,
     /// Quirk profile applied to the canonical request before encode.
     pub quirks: Option<&'static Profile>,
+    /// Ask for whole replies and rebuild the client's requested stream.
+    pub stream_off: bool,
     /// Idle deadline the kernel enforces between body chunks.
     ///
     /// A pooled client's reqwest read timeout is instead the daemon-wide
@@ -178,6 +180,7 @@ impl Endpoint {
             headers: Vec::new(),
             pass_headers: Vec::new(),
             quirks: None,
+            stream_off: false,
             timeout: Duration::from_secs(60),
             client: None,
             client_slot: None,
@@ -300,6 +303,7 @@ pub(crate) struct Upstream {
     headers: HeaderMap,
     pass_headers: Vec<String>,
     quirks: Option<&'static Profile>,
+    pub(crate) stream_off: bool,
     base_url: String,
     preset: Option<String>,
     state: Arc<hofund_quirks::RequestState>,
@@ -388,6 +392,7 @@ impl Upstream {
             headers,
             pass_headers: endpoint.pass_headers.clone(),
             quirks: endpoint.quirks,
+            stream_off: endpoint.stream_off,
             base_url: endpoint.base_url,
             preset: endpoint.preset.clone(),
             state: Arc::new(hofund_quirks::RequestState::default()),
@@ -646,6 +651,7 @@ pub(crate) async fn execute_at(
 pub(crate) struct Sent<'a> {
     response: reqwest::Response,
     streaming: bool,
+    asked_whole: bool,
     cross_protocol: bool,
     codec: &'a dyn Codec,
     allocation_quota_rate: bool,
@@ -658,6 +664,7 @@ impl Sent<'_> {
             return raw_completion(
                 self.response,
                 self.streaming,
+                self.asked_whole,
                 self.codec,
                 self.allocation_quota_rate,
             )
@@ -665,6 +672,31 @@ impl Sent<'_> {
         }
         // Cross-protocol only. Extensions are stripped on the way back,
         // except a served `service_tier`.
+        if self.streaming && self.asked_whole {
+            let bytes = self.response.bytes().await.map_err(map_body)?;
+            if let Some(error) =
+                hofund_plugin_sdk::transport::carried_error(&bytes, self.allocation_quota_rate)
+            {
+                return Err(ProviderError::from_plugin(error));
+            }
+            let mut decoded = self
+                .codec
+                .decode_response(&bytes)
+                .map_err(|error| ProviderError::decode(error.to_string()))?;
+            hofund_codec::service_tier::retain_response_tier(&mut decoded);
+            let events =
+                crate::stream_off::response_events(decoded)
+                    .into_iter()
+                    .map(|mut event| {
+                        event.strip_extensions();
+                        hofund_codec::service_tier::retain_served_tier(&mut event);
+                        Ok(event)
+                    });
+            return Ok(tag_codec(
+                self.codec,
+                Completion::Stream(Box::pin(futures_util::stream::iter(events))),
+            ));
+        }
         if self.streaming {
             let codec = self.codec;
             let events = SseEvents::new(
@@ -728,7 +760,7 @@ async fn send<'a>(
     upstream: &Upstream,
     url: &str,
     codec: &'a dyn Codec,
-    request: Request,
+    mut request: Request,
     prepare: Option<Prepare>,
     inbound_protocol: &str,
     route: &crate::AttemptRoute,
@@ -736,10 +768,31 @@ async fn send<'a>(
 ) -> Result<Sent<'a>, ProviderError> {
     let cross_protocol = codec.id() != inbound_protocol;
     let streaming = request.stream;
+    let asked_whole = streaming && upstream.stream_off;
     let model = request.model.clone();
-    let outbound = outbound_headers(upstream, &request);
+    let mut outbound = outbound_headers(upstream, &request);
+    if asked_whole {
+        outbound.insert(
+            reqwest::header::ACCEPT,
+            HeaderValue::from_static("application/json"),
+        );
+        request.stream = false;
+    }
     let whole = prepare_body(upstream, codec, request, prepare, inbound_protocol)?;
-    let shortened = hook.and_then(|hook| hook.prepare(route, &whole));
+    let whole = if asked_whole {
+        crate::stream_off::whole_request_body(codec, whole)
+    } else {
+        whole
+    };
+    let shortened = hook
+        .and_then(|hook| hook.prepare(route, &whole))
+        .map(|body| {
+            if asked_whole {
+                crate::stream_off::whole_request_body(codec, body)
+            } else {
+                body
+            }
+        });
     let delta = shortened.is_some();
     let mut body = shortened.unwrap_or_else(|| whole.clone());
     let mut response = send_json(upstream, url, body.clone(), outbound.clone()).await?;
@@ -848,6 +901,7 @@ async fn send<'a>(
     Ok(Sent {
         response,
         streaming,
+        asked_whole,
         cross_protocol,
         codec,
         allocation_quota_rate: upstream.allocation_quota_rate,
@@ -903,13 +957,21 @@ fn refusal(
 pub(crate) async fn raw_completion(
     response: reqwest::Response,
     streaming: bool,
+    asked_whole: bool,
     codec: &dyn Codec,
     allocation_quota_rate: bool,
 ) -> Result<Completion, ProviderError> {
-    if streaming {
+    if streaming && !asked_whole {
         return raw_stream(response, codec).await;
     }
     let bytes = response.bytes().await.map_err(map_body)?;
+    let bytes = if asked_whole {
+        crate::stream_off::whole_as_stream(codec, &bytes)
+            .map(bytes::Bytes::from)
+            .unwrap_or(bytes)
+    } else {
+        bytes
+    };
     if let Some(error) = hofund_plugin_sdk::transport::carried_error(&bytes, allocation_quota_rate)
     {
         return Err(ProviderError::from_plugin(error));
@@ -1534,6 +1596,7 @@ mod tests {
             headers: Vec::new(),
             pass_headers: Vec::new(),
             quirks: None,
+            stream_off: false,
             timeout: Duration::from_secs(1),
             client: None,
             client_slot: None,

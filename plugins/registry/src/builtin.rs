@@ -115,6 +115,7 @@ pub fn openai_compat(
     let secret =
         (!endpoint.api_key.is_empty()).then(|| SecretString::from(endpoint.api_key.clone()));
     let allocation_quota_rate = matches!(endpoint.preset.as_deref(), Some("qwen" | "qwen-cn"));
+    let stream_off = endpoint.stream_off;
     let zero_price_free = listed_zero_price_free(&endpoint);
     endpoint.zero_price_free = zero_price_free;
     let adapter = Arc::new(OpenAiCompat::new(protocol, endpoint).map_err(build_error)?);
@@ -135,6 +136,7 @@ pub fn openai_compat(
             .preset(preset)
             .allocation_quota_rate(allocation_quota_rate)
             .missing_v1_retry(adapter.base_learning()),
+        stream_off,
         secret,
         counts: false,
         bridged,
@@ -208,6 +210,7 @@ fn fit_generative_effort(request: &mut Request, target: &Target) {
 struct Direct {
     http: HttpHandle,
     target: Target,
+    stream_off: bool,
     secret: Option<SecretString>,
     counts: bool,
     bridged: Bridged,
@@ -234,14 +237,18 @@ impl UpstreamProvider for Direct {
     ) -> Result<PluginCompletion, PluginError> {
         fit_generative_effort(&mut request, &self.target);
         let model = request.model.clone();
-        let result = wire::execute(
-            &self.http,
-            &self.target,
-            self.secret.as_ref(),
-            request,
-            inbound,
-        )
-        .await;
+        let result = if self.stream_off {
+            self.bridged.execute(request, inbound).await
+        } else {
+            wire::execute(
+                &self.http,
+                &self.target,
+                self.secret.as_ref(),
+                request,
+                inbound,
+            )
+            .await
+        };
         match result {
             Ok(completion) => Ok(completion),
             Err(error)
@@ -383,6 +390,7 @@ pub fn anthropic(
     let quirks = endpoint.quirks;
     let preset = endpoint.preset.clone();
     let zero_price_free = listed_zero_price_free(&endpoint);
+    let stream_off = endpoint.stream_off;
     endpoint.zero_price_free = zero_price_free;
     let secret =
         (!endpoint.api_key.is_empty()).then(|| SecretString::from(endpoint.api_key.clone()));
@@ -401,6 +409,7 @@ pub fn anthropic(
             .classify_status(Arc::new(move |_status, _headers, _body, error| {
                 hofund_plugin_sdk::account_off::messages_account_off(&base, error, false)
             })),
+        stream_off,
         secret,
         counts: true,
         bridged,
@@ -483,6 +492,7 @@ pub fn generative(
     let headers = endpoint.headers.clone();
     let quirks = endpoint.quirks;
     let preset = endpoint.preset.clone();
+    let stream_off = endpoint.stream_off;
     let secret =
         (!endpoint.api_key.is_empty()).then(|| SecretString::from(endpoint.api_key.clone()));
     let adapter = Arc::new(Generative::new(endpoint).map_err(build_error)?);
@@ -494,6 +504,7 @@ pub fn generative(
     Ok(Arc::new(Direct {
         http: host.http().clone(),
         target,
+        stream_off,
         secret,
         counts: true,
         bridged: Bridged { inner: adapter },
@@ -598,7 +609,14 @@ fn reject_options(raw: &RawTable, id: &str, protocol: bool) -> Result<(), Config
 fn is_kernel(key: &str, protocol: bool) -> bool {
     matches!(
         key,
-        "id" | "base_url" | "preset" | "api_key" | "credential" | "quirks" | "headers" | "region"
+        "id" | "base_url"
+            | "preset"
+            | "api_key"
+            | "credential"
+            | "quirks"
+            | "headers"
+            | "region"
+            | "stream_off"
     ) || (protocol && key == "protocol")
 }
 
@@ -707,6 +725,13 @@ fn read_endpoint(
         );
     }
     endpoint.headers = read_headers(raw)?;
+    endpoint.stream_off = match raw.get("stream_off") {
+        None => false,
+        Some(RawValue::Boolean(value)) => *value,
+        Some(_) => {
+            return Err(ConfigError::new("stream_off must be a boolean").with_path("stream_off"));
+        }
+    };
     Ok(EndpointConfig {
         endpoint,
         protocol: None,
@@ -1088,6 +1113,70 @@ mod tests {
             assert_eq!(error.scopes_model(), scoped, "{model} at {preset}");
         }
         server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn d312_direct_transport_asks_whole_and_returns_a_raw_stream() {
+        use hofund_plugin_api::{Completion, ProtocolId, Request};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "model": "demo",
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "pong"},
+                    "finish_reason": "stop"
+                }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let root = tempfile::tempdir().expect("state");
+        let host = hofund_kit_upstream::runtime_host(
+            hofund_plugin_api::PluginId::from_static("d312"),
+            "test-key",
+            root.path(),
+            hofund_kit_upstream::HttpLimits::default(),
+        )
+        .expect("host");
+        let mut endpoint = hofund_provider::Endpoint::new("whole", format!("{}/v1", server.uri()));
+        endpoint.stream_off = true;
+        let provider = super::openai_compat(hofund_provider::OpenAiProtocol::Chat, endpoint, &host)
+            .expect("provider");
+        let mut request = Request::new("demo");
+        request.stream = true;
+        let completion = provider
+            .execute(request, ProtocolId::OPENAI_CHAT)
+            .await
+            .expect("whole reply");
+        let Completion::Raw(mut body) = completion.peel() else {
+            panic!("expected raw stream");
+        };
+        let mut bytes = Vec::new();
+        while let Some(chunk) = body.next_chunk().await {
+            bytes.extend_from_slice(&chunk.expect("chunk"));
+        }
+        let text = String::from_utf8(bytes).expect("stream text");
+        assert!(text.contains("pong"), "{text}");
+        assert!(text.contains("data: [DONE]"), "{text}");
+        let seen = server.received_requests().await.expect("request");
+        let body: serde_json::Value = serde_json::from_slice(&seen[0].body).expect("json");
+        assert_eq!(body["stream"], serde_json::json!(false));
+        assert_eq!(
+            seen[0]
+                .headers
+                .get("accept")
+                .expect("accept")
+                .to_str()
+                .expect("accept text"),
+            "application/json"
+        );
     }
 
     #[tokio::test]
