@@ -322,6 +322,13 @@ impl Decoder {
         let reasoning = take_string(&mut delta, "reasoning_content")?;
         let extra_reasoning = take_saying(&mut delta, "reasoning");
         let reasoning_text = take_saying(&mut delta, "reasoning_text");
+        let ignore_extra_reasoning = reasoning_text
+            .as_ref()
+            .and_then(Value::as_str)
+            .is_some_and(|text| !text.is_empty())
+            && extra_reasoning
+                .as_ref()
+                .is_some_and(|value| value.as_str().is_none_or(|text| text.is_empty()));
         let has_preferred_reasoning = reasoning.as_ref().is_some_and(|text| !text.is_empty())
             || extra_reasoning
                 .as_ref()
@@ -383,7 +390,9 @@ impl Decoder {
                 self.decode_tool_delta(events, call)?;
             }
         }
-        if let Some(reasoning) = extra_reasoning {
+        if let Some(reasoning) = extra_reasoning
+            && !ignore_extra_reasoning
+        {
             self.push_reasoning(events, reasoning);
         }
         if !has_preferred_reasoning && let Some(reasoning) = reasoning_text {
@@ -976,6 +985,13 @@ fn decode_message(value: Value) -> Result<Message, CodecError> {
     let reasoning = take_string(&mut object, "reasoning_content")?;
     let extra_reasoning = take_saying(&mut object, "reasoning");
     let reasoning_text = take_saying(&mut object, "reasoning_text");
+    let ignore_extra_reasoning = reasoning_text
+        .as_ref()
+        .and_then(Value::as_str)
+        .is_some_and(|text| !text.is_empty())
+        && extra_reasoning
+            .as_ref()
+            .is_some_and(|value| value.as_str().is_none_or(|text| text.is_empty()));
     let has_preferred_reasoning = reasoning.as_ref().is_some_and(|text| !text.is_empty())
         || extra_reasoning
             .as_ref()
@@ -998,7 +1014,9 @@ fn decode_message(value: Value) -> Result<Message, CodecError> {
     if let Some(reasoning) = reasoning.filter(|text| !text.is_empty()) {
         content.push(ContentPart::thinking(reasoning));
     }
-    if let Some(extra) = extra_reasoning {
+    if let Some(extra) = extra_reasoning
+        && !ignore_extra_reasoning
+    {
         content.extend(thinking_parts(extra));
     }
     if !has_preferred_reasoning && let Some(reasoning) = reasoning_text {

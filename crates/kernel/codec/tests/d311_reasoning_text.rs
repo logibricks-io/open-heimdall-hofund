@@ -139,14 +139,85 @@ fn d311_empty_existing_reasoning_fields_fall_back() {
     assert_eq!(thinking(&assemble(&events).message), THOUGHT);
 }
 
+fn assert_normal_thought(message: &Message) {
+    let thoughts: Vec<_> = message
+        .content
+        .iter()
+        .filter_map(|part| match part {
+            ContentPart::Thinking(part) => Some(part),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(thoughts.len(), 1);
+    assert_eq!(thoughts[0].text, THOUGHT);
+    assert!(!thoughts[0].redacted);
+    assert!(thoughts[0].data.is_none());
+}
+
 #[test]
 fn d311_textless_reasoning_values_fall_back() {
-    for reasoning in [r#"{"detail":true}"#, "7", r#"[{"detail":true}]"#] {
+    for reasoning in [
+        r#"{"detail":true}"#,
+        "7",
+        r#"[{"detail":true}]"#,
+        r#"{"text":"structured"}"#,
+        r#"[{"text":"structured"}]"#,
+    ] {
         let fields = format!(r#""reasoning":{reasoning},"reasoning_text":"{THOUGHT}""#);
-        assert_eq!(thinking(&whole_with_fields(&fields).message), THOUGHT);
         let events = stream_with_fields(&fields);
-        assert_eq!(thinking(&assemble(&events).message), THOUGHT);
+        assert!(events.iter().all(|event| !matches!(
+            event,
+            hofund_ir::StreamEvent::ContentBlockStart(start)
+                if matches!(&start.block, hofund_ir::BlockStart::Thinking { redacted: true, .. })
+        )));
+        let response = assemble(&events);
+        assert_normal_thought(&response.message);
+
+        let chat: Value = serde_json::from_slice(
+            &OpenAiChat
+                .encode_response(&response)
+                .expect("chat encoding"),
+        )
+        .expect("json");
+        assert_eq!(chat["choices"][0]["message"]["reasoning_content"], THOUGHT);
+
+        let messages: Value = serde_json::from_slice(
+            &AnthropicMessages
+                .encode_response(&response)
+                .expect("messages encoding"),
+        )
+        .expect("json");
+        let content = messages["content"].as_array().expect("content");
+        assert!(
+            content
+                .iter()
+                .any(|part| { part["type"] == "thinking" && part["thinking"] == THOUGHT })
+        );
+        assert!(
+            content
+                .iter()
+                .all(|part| part["type"] != "redacted_thinking")
+        );
+
+        let message_stream = String::from_utf8(
+            AnthropicMessages
+                .encode_stream(&events)
+                .expect("messages stream"),
+        )
+        .expect("utf8");
+        assert!(message_stream.contains("thinking_delta"));
+        assert!(message_stream.contains(THOUGHT));
+        assert!(!message_stream.contains("redacted_thinking"));
+        assert_normal_thought(&whole_with_fields(&fields).message);
     }
+}
+
+#[test]
+fn d311_non_string_reasoning_without_fallback_is_unchanged() {
+    let fields = r#""reasoning":{"text":"structured"}"#;
+    assert_eq!(thinking(&whole_with_fields(fields).message), "structured");
+    let events = stream_with_fields(fields);
+    assert_eq!(thinking(&assemble(&events).message), "structured");
 }
 
 #[test]

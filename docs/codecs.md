@@ -239,7 +239,10 @@ so a reply that only carries it is not empty after extension bags are
 stripped. `reasoning`, `reasoning_text`, and `reasoning_details` are thinking
 (readable text, or the original JSON when the value has no text).
 `reasoning_text` is a fallback when neither `reasoning_content` nor
-`reasoning` is a non-empty string. A string `refusal` is text. Encode writes thinking back as
+`reasoning` is a non-empty string. When that fallback is a non-empty string,
+a non-string `reasoning` value is ignored rather than opening a redacted block
+or adding its own text. Without the fallback, non-string `reasoning` behavior
+is unchanged. A string `refusal` is text. Encode writes thinking back as
 `reasoning_content` and a legacy call back as `tool_calls`.
 
 Chat Completions accepts only `type: "function"` tools. Any other Chat tool
