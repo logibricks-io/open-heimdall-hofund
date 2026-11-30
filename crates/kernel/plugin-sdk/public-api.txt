@@ -157,6 +157,7 @@ mod register
 mod role_price
 mod rsa
 mod sigv4
+mod stream_off
 mod time
 mod time::zone
 mod transport
@@ -324,6 +325,10 @@ sigv4::fn canonical_uri (wire_path : & str , encoding : UriEncoding) -> String
 sigv4::fn model_wire_uri (model : & str , stream : bool) -> String
 sigv4::fn payload_hash (payload : & [u8]) -> String
 sigv4::fn sign (input : & SignInput < '_ >) -> Result < Signature , SignError >
+stream_off::fn is_stream (bytes : & [u8]) -> bool
+stream_off::fn response_events (response : Response , encoder_protocol : & str) -> Vec < StreamEvent >
+stream_off::fn whole_as_stream (codec : & dyn Codec , bytes : & [u8]) -> Option < Vec < u8 > >
+stream_off::fn whole_request_body (codec : & dyn Codec , body : Vec < u8 >) -> Vec < u8 >
 string_items
 text_response
 time::fn format_rfc3339 (instant : SystemTime) -> String
@@ -395,6 +400,7 @@ wire::Target::const fn chatgpt_codex_zstd (mut self , enabled : bool) -> Self
 wire::Target::const fn generate_in_body (mut self , enabled : bool) -> Self
 wire::Target::const fn protocol (& self) -> ProtocolId
 wire::Target::const fn request_body_gzip (mut self , enabled : bool) -> Self
+wire::Target::const fn stream_off (mut self , enabled : bool) -> Self
 wire::Target::fn base_url (& self) -> & str
 wire::Target::fn classify_status (mut self , classify : StatusClassify) -> Self
 wire::Target::fn credential (mut self , credential : CredentialStyle) -> Self

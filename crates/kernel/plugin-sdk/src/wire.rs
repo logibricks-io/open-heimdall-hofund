@@ -3193,6 +3193,8 @@ mod tests {
                 codec: &OpenAiResponses,
                 cross_protocol,
                 streaming: true,
+                asked_whole: false,
+                inbound: hofund_plugin_api::ProtocolId::OPENAI_RESPONSES,
                 unwrap: None,
                 watch: None,
                 observe: None,
@@ -3349,6 +3351,8 @@ mod tests {
                 codec: &OpenAiChat,
                 cross_protocol: false,
                 streaming: false,
+                asked_whole: false,
+                inbound: hofund_plugin_api::ProtocolId::OPENAI_CHAT,
                 unwrap: None,
                 watch: None,
                 observe: Some(Arc::new(move |chunk| {
