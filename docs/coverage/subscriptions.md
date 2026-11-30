@@ -92,7 +92,7 @@ Account discovery is implemented for subscriptions that declare an agent home an
 
 | subscription | agent home | credential files read |
 |---|---|---|
-| claude | `CLAUDE_CONFIG_DIR` or `~/.claude` | macOS Keychain (`keychain.rs`; `r5_42`–`r5_47`, `d309_*`); agent-home reads keep `.credentials.json` fallback after non-44 or malformed output, while a saved config dir falls back only after exit 44 |
+| claude | `CLAUDE_CONFIG_DIR` or `~/.claude` | macOS Keychain (`keychain.rs`; `r5_42`–`r5_47`, `d309_*`); with `.credentials.json` and `.claude.json` fallback; agent-home reads keep the `.credentials.json` fallback after non-44 or malformed output, while a saved config dir falls back only after exit 44 |
 | codex | `CODEX_HOME` or `~/.codex` | `auth.json` (file mode) |
 | devin | `XDG_DATA_HOME` or `~/.local/share/devin` | `credentials.toml` |
 | kiro | `KIRO_IDE_CACHE` or `~/.aws/sso/cache` | `kiro-auth-token.json` |
