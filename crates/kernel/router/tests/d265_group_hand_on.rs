@@ -417,7 +417,10 @@ async fn d265_fit_applies_windows_to_left_out_members() {
     ]);
     assert!(router.dispatch(&long_request(), "test").await.is_err());
     assert_eq!(fixture.seen(), ["mid", "wide"]);
+}
 
+#[tokio::test]
+async fn d313_fit_outage_asks_a_rate_resting_member_despite_its_window() {
     let fixture = Fixture::new();
     fixture.rest("mid", Rest::Rate);
     fixture.rest("small", Rest::Rate);
@@ -425,8 +428,11 @@ async fn d265_fit_applies_windows_to_left_out_members() {
         ("small", Reply::Unary, Some(4_000)),
         ("mid", Reply::Status(500, "failed"), Some(100_000)),
     ]);
-    assert!(router.dispatch(&long_request(), "test").await.is_err());
-    assert_eq!(fixture.seen(), ["mid"]);
+    router
+        .dispatch(&long_request(), "test")
+        .await
+        .expect("the outage asks the left-out member");
+    assert_eq!(fixture.seen(), ["mid", "small"]);
 }
 
 #[tokio::test]
