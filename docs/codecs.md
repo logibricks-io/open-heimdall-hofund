@@ -236,10 +236,11 @@ Tool results:
 
 A legacy `function_call` object on a Chat Completions message is a tool call,
 so a reply that only carries it is not empty after extension bags are
-stripped. `reasoning` and `reasoning_details` are thinking (readable text, or
-the original JSON when the value has no text). A string `refusal` is text.
-Encode writes thinking back as `reasoning_content` and a legacy call back as
-`tool_calls`.
+stripped. `reasoning`, `reasoning_text`, and `reasoning_details` are thinking
+(readable text, or the original JSON when the value has no text).
+`reasoning_text` is a fallback when `reasoning_content` and `reasoning` carry
+no value. A string `refusal` is text. Encode writes thinking back as
+`reasoning_content` and a legacy call back as `tool_calls`.
 
 Chat Completions accepts only `type: "function"` tools. Any other Chat tool
 type is `CodecError::Unsupported`. Responses accepts more than functions;
