@@ -1023,6 +1023,13 @@ pub(crate) async fn raw_completion(
     {
         return Err(ProviderError::from_plugin(error));
     }
+    if whole_metadata.is_some() && crate::stream_off::is_stream(&bytes) {
+        return raw_stream_chunks(
+            futures_util::stream::iter([Ok::<_, reqwest::Error>(bytes)]),
+            codec,
+        )
+        .await;
+    }
     let bytes = if let Some((status, headers)) = whole_metadata {
         check_whole_response(status, &headers, &bytes)?;
         crate::stream_off::whole_as_stream(codec, &bytes)
@@ -1047,7 +1054,16 @@ async fn raw_stream(
     response: reqwest::Response,
     codec: &dyn Codec,
 ) -> Result<Completion, ProviderError> {
-    let mut incoming = response.bytes_stream();
+    raw_stream_chunks(response.bytes_stream(), codec).await
+}
+
+async fn raw_stream_chunks<S>(
+    mut incoming: S,
+    codec: &dyn Codec,
+) -> Result<Completion, ProviderError>
+where
+    S: futures_util::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Unpin + Send + 'static,
+{
     let mut decoder = codec.stream_decoder();
     let mut buffered = Vec::new();
     loop {

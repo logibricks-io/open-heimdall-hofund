@@ -280,6 +280,59 @@ async fn d312_default_still_streams_and_unary_calls_stay_unary() {
 }
 
 #[tokio::test]
+async fn d312_native_and_translated_generative_array_error_is_classified() {
+    let element =
+        json!({"error": {"code": 503, "message": "unavailable", "status": "UNAVAILABLE"}});
+    let expected = hofund_plugin_sdk::transport::carried_error(
+        &serde_json::to_vec(&element).expect("element JSON"),
+        false,
+    )
+    .expect("element error")
+    .status();
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1beta/models/demo:generateContent"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([element])))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let mut endpoint = Endpoint::new("whole", format!("{}/v1beta", server.uri()));
+    endpoint.stream_off = true;
+    let provider = Generative::new(endpoint).expect("Generative adapter");
+    let native = provider.execute(request(true), "generative-language").await;
+    let translated = provider.execute(request(true), "openai-chat").await;
+    let Err(native_error) = native else {
+        panic!("array error became a native stream");
+    };
+    let Err(translated_error) = translated else {
+        panic!("array error became a translated stream");
+    };
+    assert_eq!(native_error.status, expected);
+    assert_eq!(translated_error.status, expected);
+}
+
+#[tokio::test]
+async fn d312_native_unlabelled_event_body_uses_failure_peek() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            "data: {\"error\":{\"message\":\"upstream failed\",\"type\":\"server_error\"}}\n\n",
+            "application/json",
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let mut endpoint = Endpoint::new("whole", format!("{}/v1", server.uri()));
+    endpoint.stream_off = true;
+    let provider = OpenAiCompat::new(OpenAiProtocol::Chat, endpoint).expect("Chat adapter");
+    let Err(error) = provider.execute(request(true), "openai-chat").await else {
+        panic!("event error became a successful stream");
+    };
+    assert_eq!(error.status, Some(502));
+}
+
+#[tokio::test]
 async fn d312_native_whole_error_envelopes_fail_before_reconstruction() {
     let cases = [
         (

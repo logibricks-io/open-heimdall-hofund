@@ -2328,6 +2328,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn d312_sdk_generative_array_error_is_checked_before_streaming() {
+        let element = br#"{"error":{"code":503,"message":"unavailable","status":"UNAVAILABLE"}}"#;
+        let array = br#"[{"error":{"code":503,"message":"unavailable","status":"UNAVAILABLE"}}]"#;
+        let expected = super::carried_error(element, false)
+            .expect("element error")
+            .status();
+        let native = super::whole_raw(
+            hofund_plugin_api::BodyStream::from_bytes(array.as_slice()),
+            &GenerativeLanguage,
+            false,
+            None,
+        )
+        .await;
+        let translated = super::whole_decoded(
+            hofund_plugin_api::BodyStream::from_bytes(array.as_slice()),
+            &GenerativeLanguage,
+            ProtocolId::OPENAI_CHAT,
+            false,
+            None,
+        )
+        .await;
+        let Err(native_error) = native else {
+            panic!("array error became a native stream");
+        };
+        let Err(translated_error) = translated else {
+            panic!("array error became a translated stream");
+        };
+        assert_eq!(native_error.status(), expected);
+        assert_eq!(translated_error.status(), expected);
+    }
+
+    #[tokio::test]
     async fn d312_sdk_messages_error_is_checked_before_streaming() {
         d312_assert_whole_raw_error(
             &AnthropicMessages,

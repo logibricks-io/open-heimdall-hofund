@@ -746,6 +746,15 @@ pub fn is_allocation_quota_rate(status: u16, body: &[u8]) -> bool {
 /// Whether a successful response body contains only an upstream error.
 #[must_use]
 pub fn carried_error(body: &[u8], allocation_quota_rate: bool) -> Option<PluginError> {
+    if let Ok(serde_json::Value::Array(elements)) = serde_json::from_slice(body) {
+        for element in elements {
+            let bytes = serde_json::to_vec(&element).unwrap_or_default();
+            if let Some(error) = carried_error(&bytes, allocation_quota_rate) {
+                return Some(error);
+            }
+        }
+        return None;
+    }
     if !error_body(body) {
         return None;
     }
@@ -789,12 +798,26 @@ fn numeric_legal_refusal(body: &[u8]) -> bool {
         .any(|path| value.pointer(path).and_then(serde_json::Value::as_u64) == Some(451))
 }
 
+fn numeric_error_status(body: &[u8]) -> Option<u16> {
+    let value = serde_json::from_slice::<serde_json::Value>(body).ok()?;
+    ["/error/code", "/error/status"]
+        .into_iter()
+        .filter_map(|path| value.pointer(path)?.as_u64())
+        .find_map(|status| {
+            u16::try_from(status)
+                .ok()
+                .filter(|status| (400..=599).contains(status))
+        })
+}
+
 /// The status an upstream error carried without one stands for.
 #[must_use]
 pub fn status_for_error(body: &[u8]) -> u16 {
     let text = error_text(body);
     if numeric_legal_refusal(body) {
         451
+    } else if let Some(status) = numeric_error_status(body) {
+        status
     } else if is_context_overflow_error(400, body) {
         400
     } else if text.contains("overloaded") {
@@ -2242,6 +2265,27 @@ mod tests {
         .expect_err("quota");
         assert!(!quota.is_credit());
         assert_eq!(quota.kind(), PluginErrorKind::Quota);
+    }
+
+    #[test]
+    fn d312_numeric_error_status_is_preserved() {
+        for (body, status) in [
+            (
+                r#"{"error":{"code":429,"message":"Resource exhausted.","status":"RESOURCE_EXHAUSTED"}}"#,
+                429,
+            ),
+            (r#"{"error":{"status":503,"message":"unavailable"}}"#, 503),
+            (r#"{"error":{"code":451,"message":"legally refused"}}"#, 451),
+        ] {
+            assert_eq!(super::status_for_error(body.as_bytes()), status, "{body}");
+            assert_eq!(
+                super::carried_error(body.as_bytes(), false)
+                    .expect("carried error")
+                    .status(),
+                Some(status),
+                "{body}"
+            );
+        }
     }
 
     #[test]
