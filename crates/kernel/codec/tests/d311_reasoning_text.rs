@@ -98,11 +98,11 @@ fn d311_whole_message_is_thinking_and_survives_translation() {
 #[test]
 fn d311_existing_reasoning_fields_keep_precedence() {
     for fields in [
-        format!(r#""reasoning_content":"primary","reasoning_text":"fallback""#),
-        format!(r#""reasoning":"primary","reasoning_text":"fallback""#),
+        r#""reasoning_content":"primary","reasoning_text":"fallback""#,
+        r#""reasoning":"primary","reasoning_text":"fallback""#,
     ] {
-        assert_eq!(thinking(&whole_with_fields(&fields).message), "primary");
-        let events = stream_with_fields(&fields);
+        assert_eq!(thinking(&whole_with_fields(fields).message), "primary");
+        let events = stream_with_fields(fields);
         assert_eq!(thinking(&assemble(&events).message), "primary");
     }
 }
