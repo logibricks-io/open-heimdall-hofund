@@ -4,9 +4,12 @@
 
 mod command_code;
 mod control_plans;
+mod glm_search;
 mod key_balances;
 mod key_plans;
 mod stepfun;
+
+pub use glm_search::{SearchHit, glm_search, glm_search_endpoint};
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};

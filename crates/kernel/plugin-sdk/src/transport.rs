@@ -245,6 +245,12 @@ impl Call {
         Self::new("GET", uri)
     }
 
+    /// `DELETE` `uri`. `uri` is absolute.
+    #[must_use]
+    pub fn delete(uri: impl Into<String>) -> Self {
+        Self::new("DELETE", uri)
+    }
+
     fn new(method: &'static str, uri: impl Into<String>) -> Self {
         Self {
             method,
