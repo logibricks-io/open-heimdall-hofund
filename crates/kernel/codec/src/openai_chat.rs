@@ -319,6 +319,21 @@ impl Decoder {
         mut delta: Object,
     ) -> Result<(), CodecError> {
         let _role = take_string(&mut delta, "role")?;
+        let reasoning = take_string(&mut delta, "reasoning_content")?;
+        let extra_reasoning = take_saying(&mut delta, "reasoning");
+        let reasoning_text = take_saying(&mut delta, "reasoning_text");
+        let ignore_extra_reasoning = reasoning_text
+            .as_ref()
+            .and_then(Value::as_str)
+            .is_some_and(|text| !text.is_empty())
+            && extra_reasoning
+                .as_ref()
+                .is_some_and(|value| value.as_str().is_none_or(|text| text.is_empty()));
+        let has_preferred_reasoning = reasoning.as_ref().is_some_and(|text| !text.is_empty())
+            || extra_reasoning
+                .as_ref()
+                .and_then(Value::as_str)
+                .is_some_and(|text| !text.is_empty());
         if let Some(content) = take_content_string(&mut delta)?
             && !content.is_empty()
         {
@@ -332,7 +347,7 @@ impl Decoder {
                 extensions: Extensions::new(),
             }));
         }
-        if let Some(reasoning) = take_string(&mut delta, "reasoning_content")?
+        if let Some(reasoning) = reasoning
             && !reasoning.is_empty()
         {
             if !self.thinking_open {
@@ -375,7 +390,12 @@ impl Decoder {
                 self.decode_tool_delta(events, call)?;
             }
         }
-        if let Some(reasoning) = take_saying(&mut delta, "reasoning") {
+        if let Some(reasoning) = extra_reasoning
+            && !ignore_extra_reasoning
+        {
+            self.push_reasoning(events, reasoning);
+        }
+        if !has_preferred_reasoning && let Some(reasoning) = reasoning_text {
             self.push_reasoning(events, reasoning);
         }
         if let Some(details) = take_saying(&mut delta, "reasoning_details") {
@@ -431,8 +451,9 @@ impl Decoder {
         }));
     }
 
-    /// `reasoning` and `reasoning_details` are a reply even when they are not
-    /// a string `reasoning_content`. Readable text becomes a thinking delta.
+    /// `reasoning`, `reasoning_text`, and `reasoning_details` are a reply even
+    /// when they are not a string `reasoning_content`. Readable text becomes a
+    /// thinking delta.
     /// A value that says something without text (an empty object in
     /// `reasoning_details`) stays on the thinking block so extension stripping
     /// cannot drop it.
@@ -963,6 +984,19 @@ fn decode_message(value: Value) -> Result<Message, CodecError> {
     }
     let reasoning = take_string(&mut object, "reasoning_content")?;
     let extra_reasoning = take_saying(&mut object, "reasoning");
+    let reasoning_text = take_saying(&mut object, "reasoning_text");
+    let ignore_extra_reasoning = reasoning_text
+        .as_ref()
+        .and_then(Value::as_str)
+        .is_some_and(|text| !text.is_empty())
+        && extra_reasoning
+            .as_ref()
+            .is_some_and(|value| value.as_str().is_none_or(|text| text.is_empty()));
+    let has_preferred_reasoning = reasoning.as_ref().is_some_and(|text| !text.is_empty())
+        || extra_reasoning
+            .as_ref()
+            .and_then(Value::as_str)
+            .is_some_and(|text| !text.is_empty());
     let reasoning_details = take_saying(&mut object, "reasoning_details");
     let refusal = take_string(&mut object, "refusal")?;
     let function_call = take_saying(&mut object, "function_call");
@@ -980,8 +1014,13 @@ fn decode_message(value: Value) -> Result<Message, CodecError> {
     if let Some(reasoning) = reasoning.filter(|text| !text.is_empty()) {
         content.push(ContentPart::thinking(reasoning));
     }
-    if let Some(extra) = extra_reasoning {
+    if let Some(extra) = extra_reasoning
+        && !ignore_extra_reasoning
+    {
         content.extend(thinking_parts(extra));
+    }
+    if !has_preferred_reasoning && let Some(reasoning) = reasoning_text {
+        content.extend(thinking_parts(reasoning));
     }
     if let Some(details) = reasoning_details {
         content.extend(thinking_parts(details));

@@ -344,13 +344,19 @@ pub fn stream_report(body: &[u8]) -> Result<ProbeReport, PluginError> {
                         .get("delta")
                         .and_then(Value::as_object)
                         .is_some_and(|delta| {
-                            ["content", "reasoning", "reasoning_content", "tool_calls"]
-                                .iter()
-                                .any(|key| {
-                                    delta.get(*key).is_some_and(|value| {
-                                        !value.is_null() && value.as_str() != Some("")
-                                    })
+                            [
+                                "content",
+                                "reasoning",
+                                "reasoning_content",
+                                "reasoning_text",
+                                "tool_calls",
+                            ]
+                            .iter()
+                            .any(|key| {
+                                delta.get(*key).is_some_and(|value| {
+                                    !value.is_null() && value.as_str() != Some("")
                                 })
+                            })
                         })
                 })
             })

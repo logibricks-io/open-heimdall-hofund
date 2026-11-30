@@ -216,6 +216,7 @@ fn map_says(delta: &Map<String, Value>) -> bool {
         "refusal",
         "reasoning_content",
         "reasoning",
+        "reasoning_text",
         "function_call",
     ]
     .into_iter()
