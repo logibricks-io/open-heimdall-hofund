@@ -99,6 +99,7 @@ impl Account {
 
 /// One quota window returned by a poll.
 #[derive(Clone, Debug, PartialEq)]
+#[allow(clippy::struct_excessive_bools)]
 #[non_exhaustive]
 pub struct QuotaWindow {
     name: String,
@@ -106,7 +107,7 @@ pub struct QuotaWindow {
     limit: Option<u64>,
     resets_at: Option<SystemTime>,
     blocking: bool,
-    aside: Option<()>,
+    aside: bool,
     trial_credits: bool,
     scope_model: Option<String>,
     models: Vec<String>,
@@ -204,7 +205,7 @@ impl QuotaWindow {
             limit,
             resets_at,
             blocking: true,
-            aside: None,
+            aside: false,
             trial_credits: false,
             scope_model: None,
             models: Vec::new(),
@@ -243,7 +244,7 @@ impl QuotaWindow {
     /// Excludes this display window from routing without changing its card.
     #[must_use]
     pub const fn with_aside(mut self, aside: bool) -> Self {
-        self.aside = if aside { Some(()) } else { None };
+        self.aside = aside;
         self
     }
 
@@ -377,7 +378,7 @@ impl QuotaWindow {
     /// Whether this display window is excluded from routing.
     #[must_use]
     pub const fn aside(&self) -> bool {
-        self.aside.is_some()
+        self.aside
     }
 
     /// Whether this is a remaining trial or bonus credit window.

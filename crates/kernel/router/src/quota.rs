@@ -44,6 +44,7 @@ struct BalanceMove {
 
 /// Routing metadata and the public representation of one quota window.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct WindowInfo {
     /// Public window fields.
     pub span: QuotaSpan,
@@ -51,8 +52,8 @@ pub struct WindowInfo {
     #[serde(default = "yes")]
     pub blocking: bool,
     /// Whether this display window is excluded from routing.
-    #[serde(default)]
-    pub aside: Option<()>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub aside: bool,
     /// Whether this window is a remaining trial or bonus rather than bought credit.
     #[serde(default)]
     pub trial_credits: bool,
@@ -83,7 +84,7 @@ impl WindowInfo {
         Self {
             span,
             blocking: true,
-            aside: None,
+            aside: false,
             trial_credits: false,
             scope_model: None,
             models: Vec::new(),
@@ -174,7 +175,7 @@ impl WindowInfo {
         Self {
             span,
             blocking: window.blocking(),
-            aside: window.aside().then_some(()),
+            aside: window.aside(),
             trial_credits: window.trial_credits(),
             scope_model: window.scope_model().map(str::to_owned),
             models: window.models().to_vec(),
@@ -619,7 +620,7 @@ impl QuotaStore {
                 let windows = record
                     .windows
                     .iter()
-                    .filter(|info| info.aside.is_none())
+                    .filter(|info| !info.aside)
                     .map(|info| {
                         let reset = info.reset(now);
                         let expired = reset.is_some_and(|at| at <= now);
@@ -985,11 +986,10 @@ impl AllowanceWindow {
     }
 
     fn at_reset(&self, used: f64) -> f64 {
-        let mut left = 100.0 - used;
         if self.outlasts > 0.0 && self.limit > 0.0 {
-            left = (left - 100.0 * self.outlasts / self.limit).max(0.0);
+            return (100.0 * (self.limit - self.amount - self.outlasts) / self.limit).max(0.0);
         }
-        left
+        100.0 - used
     }
 
     fn expiring(&self, used: f64, now: SystemTime, until: Duration) -> Option<f64> {
@@ -1620,6 +1620,10 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
 
 const fn yes() -> bool {
     true
+}
+
+const fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[cfg(test)]
@@ -3067,12 +3071,12 @@ mod tests {
         let span = Duration::from_secs(31 * 24 * H);
         let mut plan = info("Credits", 100.0, Some(reset)).with_window_span(span);
         plan.blocking = false;
-        plan.aside = Some(());
+        plan.aside = true;
         plan.span.amount = 500.0;
         plan.span.limit = 500.0;
         let mut extra = info("Extra credits", 100.0 * 1052.83 / 3100.0, None);
         extra.blocking = false;
-        extra.aside = Some(());
+        extra.aside = true;
         extra.span.amount = 1052.83;
         extra.span.limit = 3100.0;
         extra.span.runs_out_at = Some(quota_time(runs_out));
@@ -3095,11 +3099,77 @@ mod tests {
     }
 
     #[test]
+    fn d304_r1_plugin_counts_drive_pace_and_renewal() {
+        let now = at(1_900_000_000);
+        let reset = now + Duration::from_secs(25 * H + 720);
+        let runs_out = now + Duration::from_secs(217 * H);
+        let window = PluginWindow::new("Total credits", 43, Some(100), Some(reset))
+            .expect("window")
+            .with_provider_count(1552.83, 3600.0, "credits")
+            .with_runs_out(Some(runs_out), Some(37.83))
+            .with_outlasts(2047.17)
+            .with_window_span(Duration::from_secs(31 * 24 * H));
+        let allowance = allowance_of(vec![WindowInfo::from_plugin(&window)], now);
+        let expected = 100.0 * 37.83 / 3600.0 / 217.0;
+        assert!(
+            (allowance.pace("model", now) - expected).abs() < 1e-9,
+            "pace was {}",
+            allowance.pace("model", now)
+        );
+        assert_eq!(allowance.routing_renewals("model", now), [Some(runs_out)]);
+    }
+
+    #[test]
+    fn d304_r1_asides_stay_out_of_routing_after_reload() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let now = at(1_900_000_000);
+        let reset = now + Duration::from_secs(25 * H + 720);
+        let runs_out = now + Duration::from_secs(217 * H);
+        let span = Duration::from_secs(31 * 24 * H);
+        let mut plan = info("Credits", 100.0, Some(reset)).with_window_span(span);
+        plan.blocking = false;
+        plan.aside = true;
+        plan.span.amount = 500.0;
+        plan.span.limit = 500.0;
+        let mut extra = info("Extra credits", 100.0 * 1052.83 / 3100.0, None);
+        extra.blocking = false;
+        extra.aside = true;
+        extra.span.amount = 1052.83;
+        extra.span.limit = 3100.0;
+        extra.span.runs_out_at = Some(quota_time(runs_out));
+        extra.span.runs_out = 37.83;
+        let mut total =
+            info("Total credits", 100.0 * 1552.83 / 3600.0, Some(reset)).with_window_span(span);
+        total.span.amount = 1552.83;
+        total.span.limit = 3600.0;
+        total.span.runs_out_at = Some(quota_time(runs_out));
+        total.span.runs_out = 37.83;
+        total.span.outlasts = 2047.17;
+        let expected = 100.0 * 37.83 / 3600.0 / 217.0;
+        let store = QuotaStore::new(dir.path());
+        store.record_success(quota("p", "a"), vec![plan, extra, total], now);
+        let allowance = store.allowances(now).remove(0);
+        assert!((allowance.pace("model", now) - expected).abs() < 1e-9);
+        assert_eq!(allowance.routing_renewals("model", now), [Some(runs_out)]);
+        drop(store);
+
+        let reloaded = QuotaStore::new(dir.path());
+        let allowance = reloaded.allowances(now).remove(0);
+        assert!(
+            (allowance.pace("model", now) - expected).abs() < 1e-9,
+            "reloaded pace was {}",
+            allowance.pace("model", now)
+        );
+        assert_eq!(allowance.routing_renewals("model", now), [Some(runs_out)]);
+    }
+
+    #[test]
     fn d304_short_window_pace_excludes_outlasting_credit() {
         let now = at(1_900_000_000);
         let reset = now + Duration::from_secs(4 * H);
         let mut window =
             info("short", 50.0, Some(reset)).with_window_span(Duration::from_secs(5 * H));
+        window.span.amount = 500.0;
         window.span.limit = 1000.0;
         window.span.outlasts = 400.0;
         let allowance = allowance_of(vec![window], now);

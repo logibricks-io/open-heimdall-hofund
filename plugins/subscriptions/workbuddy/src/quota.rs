@@ -362,8 +362,14 @@ fn credit_window(name: &str, credits: Credits) -> Result<QuotaWindow, PluginErro
 }
 
 fn with_reset(window: &QuotaWindow, reset: SystemTime) -> Result<QuotaWindow, PluginError> {
-    let rebuilt = QuotaWindow::new(window.name(), window.used(), window.limit(), Some(reset))?
-        .with_blocking(window.blocking());
+    let mut rebuilt = QuotaWindow::new(window.name(), window.used(), window.limit(), Some(reset))?
+        .with_blocking(window.blocking())
+        .with_aside(window.aside())
+        .with_runs_out(window.runs_out_at(), window.runs_out())
+        .with_outlasts(window.outlasts());
+    if let Some(span) = window.window_span() {
+        rebuilt = rebuilt.with_window_span(span);
+    }
     Ok(match (window.provider_amount(), window.provider_limit()) {
         (Some(amount), Some(limit)) => rebuilt.with_provider_count(amount, limit, window.unit()),
         _ => rebuilt,
