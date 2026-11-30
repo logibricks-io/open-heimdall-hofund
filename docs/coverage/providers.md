@@ -96,6 +96,8 @@ The list and probe behavior that closes the two gaps below is planned in [models
 
 ## Protocol-level quirks hofund must replicate
 
+- Whole-only relays: D-312 adds opt-in `stream_off` on keyed kernel providers (`stream=off/on` in the CLI and a TUI streaming toggle), off by default. Generative Language switches from `streamGenerateContent?alt=sse` to `generateContent`; Chat, Responses, and Messages send `stream: false` with `Accept: application/json`, and Chat drops `stream_options`. A whole 2xx reply is reconstructed as the native or translated client's stream. Signed-in accounts and external provider plugins do not take it, unary calls and token counts are unchanged, and already-streamed or unrecognized bodies pass through. Tests: `crates/kernel/provider/tests/d312_stream_off.rs`, `plugins/registry/src/builtin.rs` (`d312_direct_transport_asks_whole_and_returns_a_raw_stream`), and `crates/kernel/daemon/tests/d312_stream_off.rs`; deterministic fakes and loopback mocks only.
+
 Per vendor (magpie `internal/gateway` unless noted):
 
 - Anthropic betas: drop `anthropic-beta` values a provider refuses by name, Bedrock list (`betas.go`).
