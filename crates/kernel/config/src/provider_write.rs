@@ -103,6 +103,7 @@ pub fn edit_provider_create(
 }
 
 /// Applies one provider patch while preserving unrelated fields.
+#[allow(clippy::too_many_arguments)]
 pub fn edit_provider_patch(
     text: &str,
     provider_id: &str,
