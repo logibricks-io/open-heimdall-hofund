@@ -9,7 +9,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use hofund_plugin_api::{AccountId, HostContext, PluginError, SpawnRequest};
+use hofund_plugin_api::{AccountId, AccountLease, HostContext, PluginError, SpawnRequest};
 
 use crate::COMMAND;
 use crate::launcher;
@@ -81,7 +81,7 @@ pub(crate) async fn refresh(
     let command = launcher::ClaudeCommand::resolve(host, configured, COMMAND).await?;
     let dir = account_dir(host, account)?;
     creds::private_dir(&dir)?;
-    keychain::read_sign_in_result(host, &dir, ReadContext::ConfigDir, false).await?;
+    let lease = ensure_config_dir_sign_in(host, &dir, lease, &blob).await?;
     let file = dir.join(creds::CREDENTIALS_FILE);
     let ran = run_command(host, &command, &dir, &file, &stored, &profile, &blob).await;
     let read_back = read_back_credentials(host, &dir).await;
@@ -135,7 +135,7 @@ pub(crate) async fn read_usage(
     let command = launcher::ClaudeCommand::resolve(host, configured, COMMAND).await?;
     let dir = account_dir(host, account)?;
     creds::private_dir(&dir)?;
-    keychain::read_sign_in_result(host, &dir, ReadContext::ConfigDir, false).await?;
+    let lease = ensure_config_dir_sign_in(host, &dir, lease, &blob).await?;
     let file = dir.join(creds::CREDENTIALS_FILE);
     let now = host.clock().now();
     let _cleanup = CredentialFileCleanup(&file);
@@ -162,6 +162,21 @@ pub(crate) async fn read_usage(
         lease.commit(None, updated.to_secret()).await?;
     }
     parsed
+}
+
+async fn ensure_config_dir_sign_in(
+    host: &HostContext,
+    dir: &Path,
+    lease: AccountLease,
+    blob: &SecretObject,
+) -> Result<AccountLease, PluginError> {
+    let read = keychain::read_config_dir_sign_in(host, dir, false).await?;
+    if matches!(read, keychain::ConfigDirSignIn::Empty) {
+        let lapsed = blob.clone().with_flag(creds::LAPSED, true);
+        lease.commit(None, lapsed.to_secret()).await?;
+        return Err(PluginError::auth(creds::LAPSED_REASON));
+    }
+    Ok(lease)
 }
 
 async fn read_back_credentials(
@@ -246,7 +261,7 @@ pub(crate) async fn ask(
     let command = launcher::ClaudeCommand::resolve(host, configured, COMMAND).await?;
     let dir = account_dir(host, account)?;
     creds::private_dir(&dir)?;
-    keychain::read_sign_in_result(host, &dir, ReadContext::ConfigDir, false).await?;
+    let lease = ensure_config_dir_sign_in(host, &dir, lease, &blob).await?;
     let file = dir.join(creds::CREDENTIALS_FILE);
     let work = dir.join("warmup-run");
     // Armed before the first write so every early return removes both.

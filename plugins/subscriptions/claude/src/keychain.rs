@@ -170,6 +170,11 @@ pub(crate) async fn read_sign_in_result(
     ctx: ReadContext,
     honor_discovery_off: bool,
 ) -> Result<Option<(Credentials, CredentialLocation)>, PluginError> {
+    if matches!(ctx, ReadContext::ConfigDir) {
+        return read_config_dir_sign_in(host, dir, honor_discovery_off)
+            .await
+            .map(ConfigDirSignIn::into_option);
+    }
     if honor_discovery_off && discovery_keychain_blocked() {
         return Ok(read_file_only(dir));
     }
@@ -182,15 +187,9 @@ pub(crate) async fn read_sign_in_result(
         service: service.clone(),
         account: account.clone(),
     };
-    let mine = read_keychain_item(host, dir, &service, &account).await?;
+    let mine = read_keychain_item(host, dir, &service, &account, ctx).await?;
     if matches!(mine, Some(KeychainItem::Present)) {
         return Ok(None);
-    }
-    if matches!(ctx, ReadContext::ConfigDir) {
-        if let Some(KeychainItem::Active(credentials, _)) = mine {
-            return Ok(Some((credentials, loc())));
-        }
-        return Ok(read_file_only(dir));
     }
     let hex_under_account = match mine {
         Some(KeychainItem::Active(credentials, true)) => Some(credentials),
@@ -207,7 +206,7 @@ pub(crate) async fn read_sign_in_result(
         return Ok(Some((credentials, loc())));
     }
     if let Some(KeychainItem::Active(credentials, was_hex)) =
-        read_keychain_item(host, dir, &service, "").await?
+        read_keychain_item(host, dir, &service, "", ctx).await?
     {
         if was_hex {
             let _ = write_sign_in(host, dir, &credentials.text, &loc()).await;
@@ -215,6 +214,64 @@ pub(crate) async fn read_sign_in_result(
         return Ok(Some((credentials, loc())));
     }
     Ok(None)
+}
+
+pub(crate) enum ConfigDirSignIn {
+    Active(Credentials, CredentialLocation),
+    Empty,
+    Absent,
+}
+
+impl ConfigDirSignIn {
+    fn into_option(self) -> Option<(Credentials, CredentialLocation)> {
+        match self {
+            Self::Active(credentials, location) => Some((credentials, location)),
+            Self::Empty | Self::Absent => None,
+        }
+    }
+}
+
+pub(crate) async fn read_config_dir_sign_in(
+    host: &HostContext,
+    dir: &Path,
+    honor_discovery_off: bool,
+) -> Result<ConfigDirSignIn, PluginError> {
+    if (honor_discovery_off && discovery_keychain_blocked()) || !keychain_enabled() {
+        return Ok(read_config_dir_file(dir));
+    }
+    let service = service_for(dir, ReadContext::ConfigDir);
+    let account = keychain_account();
+    match read_keychain_item(host, dir, &service, &account, ReadContext::ConfigDir).await? {
+        Some(KeychainItem::Active(credentials, _)) => Ok(ConfigDirSignIn::Active(
+            credentials,
+            CredentialLocation::Keychain { service, account },
+        )),
+        Some(KeychainItem::Present) => Ok(ConfigDirSignIn::Empty),
+        None => Ok(read_config_dir_file(dir)),
+    }
+}
+
+fn read_config_dir_file(dir: &Path) -> ConfigDirSignIn {
+    let Some(text) = creds::read_capped(&dir.join(CREDENTIALS_FILE)) else {
+        return ConfigDirSignIn::Absent;
+    };
+    if let Some(credentials) = creds::parse_credentials(&text) {
+        return ConfigDirSignIn::Active(
+            credentials,
+            CredentialLocation::File(dir.join(CREDENTIALS_FILE)),
+        );
+    }
+    if credentials_object(&text) {
+        return ConfigDirSignIn::Empty;
+    }
+    ConfigDirSignIn::Absent
+}
+
+fn credentials_object(text: &str) -> bool {
+    matches!(
+        hofund_plugin_sdk::json::from_str::<Value>(text),
+        Ok(Value::Object(root)) if root.get("claudeAiOauth").is_some()
+    )
 }
 
 enum KeychainItem {
@@ -317,6 +374,7 @@ async fn read_keychain_item(
     dir: &Path,
     service: &str,
     account: &str,
+    ctx: ReadContext,
 ) -> Result<Option<KeychainItem>, PluginError> {
     let mut args = vec!["find-generic-password", "-s", service, "-w"];
     if !account.is_empty() {
@@ -326,18 +384,23 @@ async fn read_keychain_item(
     let output = match run_security(host, &args, dir).await {
         Ok(output) => output,
         Err(SecurityError::Absent) => return Ok(None),
-        Err(SecurityError::Failed(_)) => return Err(keychain_unreadable()),
+        Err(SecurityError::Failed(_)) => return keychain_read_failed(ctx),
     };
     let (text, was_hex) = decode_keychain_output(output.trim());
     if let Some(credentials) = creds::parse_credentials(&text) {
         return Ok(Some(KeychainItem::Active(credentials, was_hex)));
     }
-    if let Ok(Value::Object(root)) = hofund_plugin_sdk::json::from_str::<Value>(&text)
-        && root.get("claudeAiOauth").is_some()
-    {
+    if credentials_object(&text) {
         return Ok(Some(KeychainItem::Present));
     }
-    Err(keychain_unreadable())
+    keychain_read_failed(ctx)
+}
+
+fn keychain_read_failed(ctx: ReadContext) -> Result<Option<KeychainItem>, PluginError> {
+    match ctx {
+        ReadContext::AgentHome => Ok(None),
+        ReadContext::ConfigDir => Err(keychain_unreadable()),
+    }
 }
 
 fn keychain_unreadable() -> PluginError {
@@ -686,13 +749,16 @@ mod tests {
             d309_file(&home, D309_STORED);
             let host = host(&dir);
             host.process().script_piped(d309_security_failure(code));
-            let read = block_on(read_sign_in(
+            let error = block_on(read_sign_in_result(
                 host.context(),
                 &home,
                 ReadContext::ConfigDir,
                 false,
-            ));
-            assert!(read.is_none(), "exit {code} used the file fallback");
+            ))
+            .err()
+            .expect("unreadable keychain");
+            assert_eq!(error.kind(), PluginErrorKind::Io);
+            assert!(error.message().contains("keychain"), "{error}");
             assert_eq!(
                 std::fs::read(home.join(CREDENTIALS_FILE)).expect("file unchanged"),
                 D309_STORED.as_bytes()
@@ -710,13 +776,16 @@ mod tests {
         d309_file(&home, D309_STORED);
         let host = host(&dir);
         host.process().script_piped(security_script("not-json"));
-        let read = block_on(read_sign_in(
+        let error = block_on(read_sign_in_result(
             host.context(),
             &home,
             ReadContext::ConfigDir,
             false,
-        ));
-        assert!(read.is_none(), "malformed output used the file fallback");
+        ))
+        .err()
+        .expect("malformed keychain");
+        assert_eq!(error.kind(), PluginErrorKind::Io);
+        assert!(error.message().contains("keychain"), "{error}");
         set_test_force_keychain(false);
     }
 
@@ -819,5 +888,104 @@ mod tests {
         .expect_err("unknown keychain");
         d309_assert_unknown_run(&host, &id, &account_dir, error);
         set_test_force_keychain(false);
+    }
+
+    #[test]
+    fn d309_agent_home_unread_keychain_still_reads_the_file() {
+        let _guard = keychain_test_lock();
+        set_test_force_keychain(true);
+        let dir = tempfile::tempdir().expect("dir");
+        let home = dir.path().join("agent-home");
+        d309_file(&home, D309_STORED);
+        let host = host(&dir);
+        host.process().script_piped(d309_security_failure(36));
+        let (credentials, location) = block_on(read_sign_in(
+            host.context(),
+            &home,
+            ReadContext::AgentHome,
+            false,
+        ))
+        .expect("agent home file sign-in");
+        assert!(matches!(location, CredentialLocation::File(_)));
+        assert_eq!(credentials.text, D309_STORED);
+        set_test_force_keychain(false);
+    }
+
+    #[test]
+    fn d309_agent_home_malformed_keychain_still_reads_the_file() {
+        let _guard = keychain_test_lock();
+        set_test_force_keychain(true);
+        let dir = tempfile::tempdir().expect("dir");
+        let home = dir.path().join("agent-home");
+        d309_file(&home, D309_STORED);
+        let host = host(&dir);
+        host.process().script_piped(security_script("not-json"));
+        let (credentials, location) = block_on(read_sign_in(
+            host.context(),
+            &home,
+            ReadContext::AgentHome,
+            false,
+        ))
+        .expect("agent home file sign-in");
+        assert!(matches!(location, CredentialLocation::File(_)));
+        assert_eq!(credentials.text, D309_STORED);
+        set_test_force_keychain(false);
+    }
+
+    #[test]
+    fn d309_refresh_with_empty_keychain_marks_lapsed_without_writing() {
+        let _guard = keychain_test_lock();
+        set_test_force_keychain(true);
+        let dir = tempfile::tempdir().expect("dir");
+        let host = host(&dir);
+        let (id, account_dir) = d309_account(&host);
+        host.process().script_piped(security_script(D309_EMPTIED));
+        let error = block_on(crate::account::refresh(
+            host.context(),
+            Some(&d309_program()),
+            &id,
+        ))
+        .expect_err("known empty keychain");
+        d309_assert_known_empty_run(&host, &id, &account_dir, error);
+        set_test_force_keychain(false);
+    }
+
+    #[test]
+    fn d309_refresh_with_missing_keychain_and_empty_file_marks_lapsed_without_writing() {
+        let _guard = keychain_test_lock();
+        set_test_force_keychain(true);
+        let dir = tempfile::tempdir().expect("dir");
+        let host = host(&dir);
+        let (id, account_dir) = d309_account(&host);
+        host.process().script_piped(d309_security_failure(44));
+        let error = block_on(crate::account::refresh(
+            host.context(),
+            Some(&d309_program()),
+            &id,
+        ))
+        .expect_err("known empty file");
+        d309_assert_known_empty_run(&host, &id, &account_dir, error);
+        set_test_force_keychain(false);
+    }
+
+    fn d309_assert_known_empty_run(
+        host: &TestHost,
+        id: &AccountId,
+        dir: &Path,
+        error: PluginError,
+    ) {
+        assert_eq!(error.kind(), PluginErrorKind::Auth);
+        assert_eq!(error.message(), creds::LAPSED_REASON);
+        assert_eq!(
+            std::fs::read(dir.join(CREDENTIALS_FILE)).expect("emptied file remains"),
+            D309_EMPTIED.as_bytes()
+        );
+        let secret = block_on(host.context().accounts().secret(id))
+            .expect("read account")
+            .expect("saved account");
+        let blob = SecretObject::parse(&secret).expect("saved blob");
+        assert!(blob.flag(creds::LAPSED));
+        assert_eq!(blob.text(creds::CREDENTIALS), Some(D309_STORED));
+        assert_eq!(host.process().piped_spawns().len(), 1);
     }
 }
