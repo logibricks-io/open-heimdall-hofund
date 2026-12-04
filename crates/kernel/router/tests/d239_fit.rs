@@ -282,6 +282,68 @@ async fn d313_fit_outage_is_told_when_the_too_small_member_also_fails() {
 }
 
 #[tokio::test]
+async fn d313_fit_outage_is_told_when_fallback_error_does_not_fail_over() {
+    for own_status in [405, 400] {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let hops = vec![
+            scripted(
+                "narrow",
+                Some(4_500),
+                &seen,
+                Script::Status(own_status),
+            ),
+            scripted("wide", Some(1_000_000), &seen, Script::Status(503)),
+        ];
+        let router = router("fit", hops);
+        let error = match router.dispatch(&long_request(20_000), "test").await {
+            Ok(_) => panic!("both members failed"),
+            Err(error) => error,
+        };
+        let RouterError::Upstream { upstream_id, error } = error else {
+            panic!("upstream error");
+        };
+        assert_eq!(upstream_id, "wide", "fallback status {own_status}");
+        assert_eq!(error.status(), Some(503), "fallback status {own_status}");
+        assert_eq!(
+            seen.lock().expect("seen").as_slice(),
+            ["wide", "narrow"],
+            "fallback status {own_status}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn d313_fit_allowance_is_told_when_fallback_error_does_not_fail_over() {
+    for own_status in [405, 400] {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let hops = vec![
+            scripted(
+                "narrow",
+                Some(4_500),
+                &seen,
+                Script::Status(own_status),
+            ),
+            scripted("wide", Some(1_000_000), &seen, Script::Quota),
+        ];
+        let router = router("fit", hops);
+        let error = match router.dispatch(&long_request(20_000), "test").await {
+            Ok(_) => panic!("both members failed"),
+            Err(error) => error,
+        };
+        let RouterError::Upstream { upstream_id, error } = error else {
+            panic!("upstream error");
+        };
+        assert_eq!(upstream_id, "wide", "fallback status {own_status}");
+        assert_eq!(error.status(), Some(429), "fallback status {own_status}");
+        assert_eq!(
+            seen.lock().expect("seen").as_slice(),
+            ["wide", "narrow"],
+            "fallback status {own_status}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn d313_fit_first_of_every_outage_is_told_when_the_fallback_fails() {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let hops = vec![
