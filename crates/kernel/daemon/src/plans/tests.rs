@@ -283,7 +283,9 @@ static D308_PRESET: crate::CompiledPreset = crate::CompiledPreset {
     zero_price_free: false,
 };
 
-struct D308Registry;
+struct D308Registry {
+    queries: Arc<std::sync::Mutex<Vec<PlanQuery>>>,
+}
 
 impl crate::DaemonRegistry for D308Registry {
     fn factory(&self, id: &str) -> Option<Arc<dyn hofund_plugin_api::DynUpstreamFactory>> {
@@ -318,7 +320,9 @@ impl crate::DaemonRegistry for D308Registry {
     }
 
     fn plan_quota(&self) -> Option<Arc<dyn hofund_plugin_api::PlanQuota>> {
-        struct Reader;
+        struct Reader {
+            queries: Arc<std::sync::Mutex<Vec<PlanQuery>>>,
+        }
 
         #[async_trait::async_trait]
         impl hofund_plugin_api::PlanQuota for Reader {
@@ -328,43 +332,70 @@ impl crate::DaemonRegistry for D308Registry {
 
             async fn read(
                 &self,
-                _query: &PlanQuery,
+                query: &PlanQuery,
                 _host: &hofund_plugin_api::HostContext,
             ) -> Result<Vec<PlanCard>, PluginError> {
+                self.queries.lock().expect("queries").push(query.clone());
                 Ok(Vec::new())
             }
         }
 
-        Some(Arc::new(Reader))
+        Some(Arc::new(Reader {
+            queries: Arc::clone(&self.queries),
+        }))
     }
 }
 
-#[test]
-fn d308_plan_queries_include_every_enabled_key_endpoint() {
+#[tokio::test]
+async fn d308_plan_queries_include_every_enabled_key_endpoint() {
     let config = config(
         "[[providers]]\nid = \"mixed\"\npreset = \"mixed\"\napi_key = \"first\"\nkey_plan = \"metered\"\n\
-         [[providers.keys]]\nkey = \"second\"\nplan = \"limited\"\n\
+         [[providers.keys]]\nkey = \"second\"\nplan = \"metered\"\n\
+         [[providers.keys]]\nkey = \"third\"\nplan = \"limited\"\n\
          [[providers.keys]]\nkey = \"disabled\"\nplan = \"limited\"\non = false\n\
          [[routes]]\nmodel = \"demo\"\nupstreams = [\"mixed\"]\n",
     );
-    let provider = &config.providers[0];
-    let keys = provider_keys::resolve(provider)
-        .expect("keys")
-        .into_iter()
-        .filter(|key| key.entry.on)
-        .collect::<Vec<_>>();
-    let registry: Arc<dyn crate::DaemonRegistry> = Arc::new(D308Registry);
-    let expected = [
+    let dir = tempfile::tempdir().expect("dir");
+    let queries = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let registry: Arc<dyn crate::DaemonRegistry> = Arc::new(D308Registry {
+        queries: Arc::clone(&queries),
+    });
+    let quotas = Arc::new(QuotaStore::new(dir.path()));
+    super::poll_provider(
+        &config,
+        &dir.path().join("hofund.toml"),
+        Some(0),
+        &registry,
+        &quotas,
+        "mixed",
+        None,
+    )
+    .await;
+
+    let queries = queries.lock().expect("queries");
+    assert_eq!(queries.len(), 3);
+    let provider_bases = [
+        "https://metered.example.test/v1",
+        "https://metered.example.test/v1",
         "https://metered.example.test/v1",
         "https://metered.example.test/v1",
         "https://limited.example.test/v1",
         "https://limited.example.test/v1",
     ];
-    for key in &keys {
-        let job = super::job(provider, &keys, key, true, &registry)
-            .expect("query")
-            .expect("supported plan");
-        assert_eq!(job.query.provider_bases(), expected);
+    let expected = [
+        ("first", "https://metered.example.test/v1", true),
+        ("second", "https://metered.example.test/v1", true),
+        ("third", "https://limited.example.test/v1", false),
+    ];
+    for (key, base, shared_plan) in expected {
+        let query = queries
+            .iter()
+            .find(|query| query.api_key() == key)
+            .expect("enabled key query");
+        assert_eq!(query.bases(), [base, base]);
+        assert_eq!(query.provider_bases(), provider_bases);
+        assert_eq!(query.has_shared_plan(), shared_plan);
+        assert!(query.has_sibling_keys());
     }
 }
 
