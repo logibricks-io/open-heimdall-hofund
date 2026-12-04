@@ -286,12 +286,7 @@ async fn d313_fit_outage_is_told_when_fallback_error_does_not_fail_over() {
     for own_status in [405, 400] {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let hops = vec![
-            scripted(
-                "narrow",
-                Some(4_500),
-                &seen,
-                Script::Status(own_status),
-            ),
+            scripted("narrow", Some(4_500), &seen, Script::Status(own_status)),
             scripted("wide", Some(1_000_000), &seen, Script::Status(503)),
         ];
         let router = router("fit", hops);
@@ -317,12 +312,7 @@ async fn d313_fit_allowance_is_told_when_fallback_error_does_not_fail_over() {
     for own_status in [405, 400] {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let hops = vec![
-            scripted(
-                "narrow",
-                Some(4_500),
-                &seen,
-                Script::Status(own_status),
-            ),
+            scripted("narrow", Some(4_500), &seen, Script::Status(own_status)),
             scripted("wide", Some(1_000_000), &seen, Script::Quota),
         ];
         let router = router("fit", hops);
