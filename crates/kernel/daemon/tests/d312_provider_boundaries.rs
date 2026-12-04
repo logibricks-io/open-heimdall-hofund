@@ -68,11 +68,7 @@ fn control_url(running: &Running, route: &str) -> String {
     )
 }
 
-async fn control_get<T: Response>(
-    running: &Running,
-    dir: &Path,
-    route: &str,
-) -> T {
+async fn control_get<T: Response>(running: &Running, dir: &Path, route: &str) -> T {
     let response = support::client()
         .get(control_url(running, route))
         .bearer_auth(token(dir))
