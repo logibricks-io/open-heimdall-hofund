@@ -803,7 +803,9 @@ impl Allowance {
                     .resets_at
                     .filter(|reset| *reset > now)
                     .or_else(|| (!span.is_zero()).then(|| now + span));
-                if window.outlasts > 0.0 && window.at_reset(window.used.clamp(0.0, 100.0)) <= 0.0 {
+                if window.outlasts > 0.0
+                    && window.at_reset(window.used.clamp(0.0, 100.0), false) <= 0.0
+                {
                     at = None;
                 }
                 if let Some(lapse) = window.runs_out_at.filter(|lapse| *lapse > now)
@@ -843,7 +845,8 @@ impl Allowance {
         let mut short: Option<f64> = None;
         let mut used: f64 = 0.0;
         for window in self.windows.iter().filter(|window| window.counts(model)) {
-            let share = if window.expired(now) {
+            let expired = window.expired(now);
+            let share = if expired {
                 0.0
             } else {
                 window.used.clamp(0.0, 100.0)
@@ -856,7 +859,7 @@ impl Allowance {
             let is_short = !span.is_zero() && span < BUDGET_SPAN;
             let until = reset.unwrap_or(if span.is_zero() { WEEK_SPAN } else { span });
             let hours = until.max(HOUR).as_secs_f64() / 3600.0;
-            let mut pace = window.at_reset(share) / hours;
+            let mut pace = window.at_reset(share, expired) / hours;
             if !is_short
                 && window.outlasts > 0.0
                 && let Some(expiring) = window.expiring(share, now, until)
@@ -985,9 +988,10 @@ impl AllowanceWindow {
         self.blocking && self.counts(model) && !self.resets_at.is_some_and(|reset| reset <= now)
     }
 
-    fn at_reset(&self, used: f64) -> f64 {
+    fn at_reset(&self, used: f64, expired: bool) -> f64 {
         if self.outlasts > 0.0 && self.limit > 0.0 {
-            let remaining = self.limit - self.amount - self.outlasts;
+            let amount = if expired { 0.0 } else { self.amount };
+            let remaining = self.limit - amount - self.outlasts;
             if remaining <= self.limit * 1e-9 {
                 return 0.0;
             }
@@ -3187,6 +3191,30 @@ mod tests {
         );
         let expected = 100.0 * 100.0 / 19032.99 / 217.0;
         assert!((allowance.pace("model", now) - expected).abs() < 1e-9);
+    }
+
+    #[test]
+    fn d304_r3_expired_total_credits_pace_uses_zero_amount() {
+        let read_at = at(1_900_000_000);
+        let reset = read_at + Duration::from_secs(25 * H + 720);
+        let runs_out = read_at + Duration::from_secs(217 * H);
+        let mut total = info("Total credits", 100.0 * 1552.83 / 3600.0, Some(reset))
+            .with_window_span(Duration::from_secs(31 * 24 * H));
+        total.span.amount = 1552.83;
+        total.span.limit = 3600.0;
+        total.span.runs_out_at = Some(quota_time(runs_out));
+        total.span.runs_out = 37.83;
+        total.span.outlasts = 2047.17;
+        let store = QuotaStore::in_memory();
+        store.record_success(quota("p", "a"), vec![total], read_at);
+
+        let allowance = store.allowances(reset).remove(0);
+        let expected = 100.0 * (3600.0 - 2047.17) / 3600.0 / 744.0;
+        assert!(
+            (allowance.pace("model", reset) - expected).abs() < 1e-9,
+            "pace was {}, expected {expected}",
+            allowance.pace("model", reset)
+        );
     }
 
     #[test]
