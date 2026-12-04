@@ -219,6 +219,7 @@ pub(crate) async fn read_sign_in_result(
 pub(crate) enum ConfigDirSignIn {
     Active(Credentials, CredentialLocation),
     Empty,
+    FileEmpty,
     Absent,
 }
 
@@ -226,7 +227,7 @@ impl ConfigDirSignIn {
     fn into_option(self) -> Option<(Credentials, CredentialLocation)> {
         match self {
             Self::Active(credentials, location) => Some((credentials, location)),
-            Self::Empty | Self::Absent => None,
+            Self::Empty | Self::FileEmpty | Self::Absent => None,
         }
     }
 }
@@ -263,7 +264,7 @@ fn read_config_dir_file(dir: &Path) -> ConfigDirSignIn {
         );
     }
     if credentials_cleared(&text) {
-        return ConfigDirSignIn::Empty;
+        return ConfigDirSignIn::FileEmpty;
     }
     ConfigDirSignIn::Absent
 }
@@ -961,7 +962,7 @@ mod tests {
             &id,
         ))
         .expect_err("known empty keychain");
-        d309_assert_known_empty_run(&host, &id, &account_dir, error);
+        d309_assert_known_empty_run(&host, &id, &account_dir, error, true);
         set_test_force_keychain(false);
     }
 
@@ -979,7 +980,71 @@ mod tests {
             &id,
         ))
         .expect_err("known empty file");
-        d309_assert_known_empty_run(&host, &id, &account_dir, error);
+        d309_assert_known_empty_run(&host, &id, &account_dir, error, false);
+        set_test_force_keychain(false);
+    }
+
+    #[test]
+    fn d309_refresh_after_sign_in_again_removes_stale_cleared_file() {
+        const RESIGNED: &str = r#"{"claudeAiOauth":{"accessToken":"new-access","refreshToken":"new-refresh","expiresAt":1900000000000}}"#;
+
+        let _guard = keychain_test_lock();
+        set_test_force_keychain(true);
+        let dir = tempfile::tempdir().expect("dir");
+        let host = host(&dir);
+        let (id, account_dir) = d309_account(&host);
+        host.process().script_piped(d309_security_failure(44));
+        let error = block_on(crate::account::refresh(
+            host.context(),
+            Some(&d309_program()),
+            &id,
+        ))
+        .expect_err("stale cleared file marks the first sign-in lapsed");
+        assert_eq!(error.kind(), PluginErrorKind::Auth);
+
+        let account = host
+            .context()
+            .accounts()
+            .account(id.clone(), "saved@example.test")
+            .expect("account");
+        let blob = SecretObject::new().with_text(creds::CREDENTIALS, RESIGNED);
+        block_on(host.context().accounts().upsert(account, blob.to_secret()))
+            .expect("sign in again");
+
+        host.process().script_piped(d309_security_failure(44));
+        host.process()
+            .script_piped(
+                PipedScript::new()
+                    .line(r#"{"loggedIn":true}"#)
+                    .exits(|spawn| {
+                        let dir =
+                            PathBuf::from(spawn.env_var(cli::CONFIG_DIR_VAR).expect("config dir"));
+                        assert!(
+                            std::fs::read_to_string(dir.join(CREDENTIALS_FILE))
+                                .is_ok_and(|text| text == RESIGNED),
+                            "the new sign-in was not materialized"
+                        );
+                        vec![]
+                    }),
+            );
+        host.process().script_piped(d309_security_failure(44));
+        block_on(crate::account::refresh(
+            host.context(),
+            Some(&d309_program()),
+            &id,
+        ))
+        .expect("refresh after sign-in again");
+
+        let secret = block_on(host.context().accounts().secret(&id))
+            .expect("read account")
+            .expect("saved account");
+        let blob = SecretObject::parse(&secret).expect("saved blob");
+        assert!(!blob.flag(creds::LAPSED));
+        assert_eq!(blob.text(creds::CREDENTIALS), Some(RESIGNED));
+        assert!(!account_dir.join(CREDENTIALS_FILE).exists());
+        let spawns = host.process().piped_spawns();
+        assert_eq!(spawns.len(), 4);
+        assert_eq!(spawns[2].arg_strings(), ["auth", "status", "--json"]);
         set_test_force_keychain(false);
     }
 
@@ -988,13 +1053,18 @@ mod tests {
         id: &AccountId,
         dir: &Path,
         error: PluginError,
+        file_remains: bool,
     ) {
         assert_eq!(error.kind(), PluginErrorKind::Auth);
         assert_eq!(error.message(), creds::LAPSED_REASON);
-        assert_eq!(
-            std::fs::read(dir.join(CREDENTIALS_FILE)).expect("emptied file remains"),
-            D309_EMPTIED.as_bytes()
-        );
+        if file_remains {
+            assert_eq!(
+                std::fs::read(dir.join(CREDENTIALS_FILE)).expect("emptied file remains"),
+                D309_EMPTIED.as_bytes()
+            );
+        } else {
+            assert!(!dir.join(CREDENTIALS_FILE).exists());
+        }
         let secret = block_on(host.context().accounts().secret(id))
             .expect("read account")
             .expect("saved account");

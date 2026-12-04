@@ -171,9 +171,15 @@ async fn ensure_config_dir_sign_in(
     blob: &SecretObject,
 ) -> Result<AccountLease, PluginError> {
     let read = keychain::read_config_dir_sign_in(host, dir, false).await?;
-    if matches!(read, keychain::ConfigDirSignIn::Empty) {
+    if matches!(
+        &read,
+        keychain::ConfigDirSignIn::Empty | keychain::ConfigDirSignIn::FileEmpty
+    ) {
         let lapsed = blob.clone().with_flag(creds::LAPSED, true);
         lease.commit(None, lapsed.to_secret()).await?;
+        if matches!(&read, keychain::ConfigDirSignIn::FileEmpty) {
+            let _ = std::fs::remove_file(dir.join(creds::CREDENTIALS_FILE));
+        }
         return Err(PluginError::auth(creds::LAPSED_REASON));
     }
     Ok(lease)
