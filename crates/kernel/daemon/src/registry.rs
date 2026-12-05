@@ -14,6 +14,8 @@ use hofund_plugin_api::{
 };
 
 pub use hofund_plugin_registry::CompiledPreset;
+#[cfg(test)]
+pub(crate) use hofund_plugin_registry::CompiledRegion;
 pub(crate) use hofund_plugin_registry::{
     catalogs_of, membership_catalogs, model_plan_of, protocol_for, resolve_region, select,
     split_catalogs, storage_id, wire_for_protocol,

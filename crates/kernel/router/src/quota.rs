@@ -601,9 +601,23 @@ impl QuotaStore {
     #[must_use]
     pub fn allowances(&self, now: SystemTime) -> Vec<Allowance> {
         let state = self.state.lock().expect("quota store");
-        report_of(&state)
+        let report = report_of(&state);
+        let plan_allowances = report
+            .iter()
+            .filter(|quota| {
+                quota.kind == QuotaKind::Plan
+                    && quota.error.is_empty()
+                    && !quota.display_only
+                    && !quota.windows.is_empty()
+            })
+            .map(served_key)
+            .collect::<BTreeSet<_>>();
+        report
             .into_iter()
             .filter(|quota| quota.error.is_empty() && !quota.display_only)
+            .filter(|quota| {
+                quota.kind != QuotaKind::Balance || !plan_allowances.contains(&served_key(quota))
+            })
             .filter_map(|quota| {
                 let key = quota_key(&quota);
                 let record = state
@@ -1640,6 +1654,42 @@ mod tests {
             balance_parts: false,
             balance_unit: "USD".into(),
         }
+    }
+
+    #[test]
+    fn d308_balance_reading_does_not_hide_the_same_member_plan() {
+        let store = QuotaStore::in_memory();
+        let now = at(1_900_000_000);
+        let mut plan = quota("provider", "key");
+        plan.kind = QuotaKind::Plan;
+        plan.member = "provider#key".to_owned();
+        store.record_success(plan, vec![info("Credits", 40.0, None)], now);
+
+        let mut balance = balance_card("provider", "key");
+        balance.member = "provider#key".to_owned();
+        balance.balance = "$1.00".to_owned();
+        let mut wallet = WindowInfo::new(QuotaSpan {
+            unit: "USD".to_owned(),
+            balance: Some(1.0),
+            ..QuotaSpan::default()
+        });
+        wallet.span.name = "Wallet".to_owned();
+        store.record_balance(
+            balance,
+            vec![wallet],
+            now,
+            BalanceRecordMeta {
+                account_wide: false,
+                balance_parts: false,
+                balance_unit: "USD".to_owned(),
+            },
+        );
+
+        let allowances = store.allowances(now);
+        assert_eq!(allowances.len(), 1);
+        assert_eq!(allowances[0].windows.len(), 1);
+        assert_eq!(allowances[0].windows[0].name, "Credits");
+        assert_eq!(allowances[0].used_for_routing("model", now), 40.0);
     }
 
     #[test]

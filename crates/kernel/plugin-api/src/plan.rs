@@ -11,6 +11,7 @@ use crate::{HostContext, PluginError};
 #[non_exhaustive]
 pub struct PlanQuery {
     bases: Vec<String>,
+    provider_bases: Vec<String>,
     api_key: String,
     access_key_id: String,
     secret_access_key: String,
@@ -19,6 +20,8 @@ pub struct PlanQuery {
     project: String,
     plan_url: String,
     now: SystemTime,
+    sibling_keys: bool,
+    shared_plan: bool,
 }
 
 impl PlanQuery {
@@ -27,6 +30,7 @@ impl PlanQuery {
     pub fn new(bases: Vec<String>, api_key: impl Into<String>) -> Self {
         Self {
             bases,
+            provider_bases: Vec::new(),
             api_key: api_key.into(),
             access_key_id: String::new(),
             secret_access_key: String::new(),
@@ -35,6 +39,8 @@ impl PlanQuery {
             project: String::new(),
             plan_url: String::new(),
             now: SystemTime::now(),
+            sibling_keys: false,
+            shared_plan: false,
         }
     }
 
@@ -50,6 +56,27 @@ impl PlanQuery {
     #[must_use]
     pub fn with_session_token(mut self, token: impl Into<String>) -> Self {
         self.session_token = token.into();
+        self
+    }
+
+    /// Marks whether the provider has other enabled keys.
+    #[must_use]
+    pub const fn with_sibling_keys(mut self, sibling_keys: bool) -> Self {
+        self.sibling_keys = sibling_keys;
+        self
+    }
+
+    /// Marks whether another enabled key uses the same plan endpoints.
+    #[must_use]
+    pub const fn with_shared_plan(mut self, shared_plan: bool) -> Self {
+        self.shared_plan = shared_plan;
+        self
+    }
+
+    /// Supplies the candidate base URLs for every enabled key, including this key.
+    #[must_use]
+    pub fn with_provider_bases(mut self, bases: Vec<String>) -> Self {
+        self.provider_bases = bases;
         self
     }
 
@@ -85,6 +112,12 @@ impl PlanQuery {
         &self.bases
     }
 
+    /// Candidate base URLs for every enabled key, including this key.
+    #[must_use]
+    pub fn provider_bases(&self) -> &[String] {
+        &self.provider_bases
+    }
+
     /// Inference API key. Callers must never log it.
     #[must_use]
     pub fn api_key(&self) -> &str {
@@ -107,6 +140,18 @@ impl PlanQuery {
     #[must_use]
     pub fn session_token(&self) -> &str {
         &self.session_token
+    }
+
+    /// Whether the provider has other enabled keys.
+    #[must_use]
+    pub const fn has_sibling_keys(&self) -> bool {
+        self.sibling_keys
+    }
+
+    /// Whether another enabled key uses the same plan endpoints.
+    #[must_use]
+    pub const fn has_shared_plan(&self) -> bool {
+        self.shared_plan
     }
 
     /// Optional team organization id.
@@ -160,6 +205,8 @@ pub struct PlanWindow {
     blocking: bool,
     display: String,
     excluded_models: Vec<String>,
+    runs_out_at: Option<SystemTime>,
+    runs_out: Option<f64>,
 }
 
 impl PlanWindow {
@@ -177,6 +224,8 @@ impl PlanWindow {
             blocking: true,
             display: String::new(),
             excluded_models: Vec::new(),
+            runs_out_at: None,
+            runs_out: None,
         }
     }
 
@@ -228,6 +277,14 @@ impl PlanWindow {
     #[must_use]
     pub fn with_excluded_models(mut self, models: Vec<String>) -> Self {
         self.excluded_models = models;
+        self
+    }
+
+    /// Sets when a non-resetting portion lapses and how much is lost then.
+    #[must_use]
+    pub const fn with_runs_out(mut self, at: Option<SystemTime>, remaining: Option<f64>) -> Self {
+        self.runs_out_at = at;
+        self.runs_out = remaining;
         self
     }
 
@@ -289,6 +346,18 @@ impl PlanWindow {
     #[must_use]
     pub fn excluded_models(&self) -> &[String] {
         &self.excluded_models
+    }
+
+    /// When a non-resetting portion ends.
+    #[must_use]
+    pub const fn runs_out_at(&self) -> Option<SystemTime> {
+        self.runs_out_at
+    }
+
+    /// How much is lost at [`Self::runs_out_at`].
+    #[must_use]
+    pub const fn runs_out(&self) -> Option<f64> {
+        self.runs_out
     }
 }
 

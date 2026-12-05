@@ -4,10 +4,11 @@ use hofund_plugin_api::{HostContext, PlanCard, PlanQuery, PlanWindow, PluginErro
 use hofund_plugin_sdk::json::Value;
 use hofund_plugin_sdk::oauth::unverified_claims;
 
-use crate::{Reader, fetch, json_body, number, time_value, vendor_error};
+use crate::{Reader, fetch, json_body, number, time_value, vendor_error, vendor_said};
 
 const HOUR: u64 = 3600;
 const DAY: u64 = 24 * HOUR;
+const USAGE_PATH: &str = "/step_plan/v1/usage";
 const RATE_PATH: &str = "/api/step.openapi.devcenter.Dashboard/QueryStepPlanRateLimit";
 const STATUS_PATH: &str = "/api/step.openapi.devcenter.Dashboard/GetStepPlanStatus";
 const REFRESH_PATH: &str = "/passport/proto.api.passport.v1.PassportService/RefreshToken";
@@ -20,7 +21,274 @@ pub(crate) struct Session {
     account: String,
 }
 
+struct KeyUsage {
+    plan: String,
+    until: Option<SystemTime>,
+    windows: Vec<PlanWindow>,
+    partial: bool,
+    no_plan: bool,
+}
+
 pub(crate) async fn read(
+    reader: &Reader,
+    query: &PlanQuery,
+    host: &HostContext,
+    platform: &str,
+    app: &str,
+) -> Result<Vec<PlanCard>, PluginError> {
+    let key_usage_url = key_usage_url(query);
+    if key_usage_url.is_none()
+        && query
+            .provider_bases()
+            .iter()
+            .any(|base| base.contains("/step_plan"))
+    {
+        return Ok(Vec::new());
+    }
+    if let Some(url) = key_usage_url {
+        let result = read_key_usage(query, host, &url).await;
+        let can_fallback = !query.session_token().trim().is_empty() && !query.has_shared_plan();
+        match result {
+            Ok(usage) if !usage.partial || !can_fallback => return key_cards(query, usage),
+            Err(error) if !can_fallback => {
+                if matches!(error.status(), Some(404 | 405)) {
+                    let message = if query.session_token().trim().is_empty() {
+                        "StepFun didn't tell this key its Step Plan: sign in to StepFun in the provider's settings"
+                    } else {
+                        "StepFun didn't tell this key its Step Plan"
+                    };
+                    return Err(PluginError::status_error(
+                        error.status().unwrap_or(404),
+                        message,
+                    ));
+                }
+                return Err(error);
+            }
+            _ if can_fallback => return read_session(reader, query, host, platform, app).await,
+            _ => unreachable!(),
+        }
+    }
+    read_session(reader, query, host, platform, app).await
+}
+
+fn key_usage_url(query: &PlanQuery) -> Option<String> {
+    if query.api_key().is_empty() {
+        return None;
+    }
+    query
+        .bases()
+        .iter()
+        .find(|base| base.contains("/step_plan"))
+        .map(|base| format!("{}{USAGE_PATH}", crate::origin(base)))
+}
+
+async fn read_key_usage(
+    query: &PlanQuery,
+    host: &HostContext,
+    url: &str,
+) -> Result<KeyUsage, PluginError> {
+    let call = hofund_plugin_sdk::Call::get(url)
+        .header("accept", "application/json")
+        .sensitive_header("authorization", format!("Bearer {}", query.api_key()));
+    let (status, body) = fetch(host, call).await?;
+    if status == 401 {
+        return Err(PluginError::auth(format!(
+            "StepFun didn't take this key ({}): it was deleted, or is mistyped; paste a current one in the provider's settings",
+            vendor_said(status, &body)
+        )));
+    }
+    if status >= 300 {
+        return Err(vendor_error(status, &body));
+    }
+    parse_key_usage(&body)
+}
+
+fn key_cards(query: &PlanQuery, usage: KeyUsage) -> Result<Vec<PlanCard>, PluginError> {
+    if usage.no_plan {
+        if query.has_sibling_keys() {
+            return Ok(Vec::new());
+        }
+        return Ok(vec![
+            PlanCard::new("").with_error("this StepFun account has no Step Plan"),
+        ]);
+    }
+    let plan = if usage.plan.is_empty() {
+        "Step Plan".to_owned()
+    } else {
+        usage.plan
+    };
+    let mut card = PlanCard::new(plan).with_windows(usage.windows);
+    if let Some(at) = usage.until {
+        card = card.with_term(at, "");
+    }
+    Ok(vec![card])
+}
+
+fn parse_key_usage(body: &[u8]) -> Result<KeyUsage, PluginError> {
+    let value = json_body(body)?;
+    let plan = value
+        .pointer("/plan/name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let until = time_value(value.pointer("/plan/subscription/expires_at_ms"));
+    let quota = value.get("quota").unwrap_or(&Value::Null);
+    let allowed = quota.get("allowed").and_then(Value::as_bool) != Some(false);
+    let reason = quota
+        .get("reason")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let mut windows = Vec::new();
+    let mut partial = false;
+    if let Some(listed) = quota.get("windows").and_then(Value::as_array) {
+        for window in listed {
+            if let Some(window) = read_key_window(window, allowed) {
+                windows.push(window);
+            } else {
+                partial = true;
+            }
+        }
+    }
+
+    let mut total = 0.0;
+    let mut left = 0.0;
+    let mut reset = None;
+    let mut runs_out_at = None;
+    let mut runs_out = 0.0;
+    let mut read_bucket = false;
+    if let Some(buckets) = quota.get("credit_buckets").and_then(Value::as_array) {
+        for bucket in buckets {
+            let mut bucket_total = number(bucket.get("total"));
+            let mut remaining = number(bucket.get("remaining"));
+            if bucket_total.is_none() || remaining.is_none() {
+                let Some(used) = number(bucket.get("used_percent")) else {
+                    continue;
+                };
+                bucket_total = Some(100.0);
+                remaining = Some(100.0 - used.clamp(0.0, 100.0));
+            }
+            let bucket_total = bucket_total.unwrap_or(0.0);
+            let remaining = remaining.unwrap_or(0.0).clamp(0.0, bucket_total.max(0.0));
+            read_bucket = true;
+            total += bucket_total;
+            left += remaining;
+            if let Some(at) = time_value(bucket.get("resets_at_ms"))
+                && (bucket.get("type").and_then(Value::as_str) == Some("subscription")
+                    || reset.is_none())
+            {
+                reset = Some(at);
+            }
+            if remaining > 0.0
+                && let Some(at) = time_value(bucket.get("expires_at_ms"))
+            {
+                if runs_out_at.is_none_or(|current| at < current) {
+                    runs_out_at = Some(at);
+                    runs_out = remaining;
+                } else if runs_out_at == Some(at) {
+                    runs_out += remaining;
+                }
+            }
+        }
+    }
+    if read_bucket {
+        let used = if total > 0.0 {
+            (total - left) / total * 100.0
+        } else {
+            100.0
+        };
+        let expires = runs_out_at.filter(|at| reset.is_none_or(|reset| *at < reset));
+        windows.push(
+            PlanWindow::new("Credits", if allowed { used } else { 100.0 })
+                .with_count(total - left, total, "credits")
+                .with_optional_reset(reset)
+                .with_runs_out(expires, expires.map(|_| runs_out)),
+        );
+    }
+    let no_plan = windows.is_empty()
+        && (value.pointer("/plan/family").and_then(Value::as_str) == Some("none")
+            || reason == "no_active_subscription");
+    if !allowed && windows.is_empty() && !no_plan {
+        return Err(PluginError::decode(format!(
+            "StepFun refuses calls on this Step Plan now: {}",
+            if reason.is_empty() {
+                "no reason given"
+            } else {
+                reason
+            }
+        )));
+    }
+    Ok(KeyUsage {
+        plan,
+        until,
+        windows,
+        partial,
+        no_plan,
+    })
+}
+
+fn read_key_window(value: &Value, allowed: bool) -> Option<PlanWindow> {
+    let used = if let Some(used) = number(value.get("used_percent")) {
+        used.clamp(0.0, 100.0)
+    } else {
+        let total = number(value.get("total"))?;
+        let remaining = number(value.get("remaining"))?;
+        if total <= 0.0 {
+            return None;
+        }
+        ((total - remaining) / total * 100.0).clamp(0.0, 100.0)
+    };
+    let mut name = value
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    if let Some(named) = value.get("name").and_then(Value::as_str)
+        && !named.is_empty()
+    {
+        name = named.to_owned();
+    }
+    let normalized = name.to_lowercase().replace(['-', ' '], "_");
+    let (name, mut span) = if normalized.contains("five_hour")
+        || normalized.contains("5_hour")
+        || normalized == "5h"
+    {
+        ("5 hours".to_owned(), Some(Duration::from_secs(5 * HOUR)))
+    } else if normalized.contains("week") || normalized == "7d" {
+        ("7 days".to_owned(), Some(Duration::from_secs(7 * DAY)))
+    } else {
+        (
+            if name.trim().is_empty() {
+                "Window".to_owned()
+            } else {
+                name.trim().to_owned()
+            },
+            None,
+        )
+    };
+    if span.is_none() {
+        for (field, unit) in [
+            ("window_ms", 0.001),
+            ("duration_ms", 0.001),
+            ("window_seconds", 1.0),
+            ("duration_seconds", 1.0),
+        ] {
+            if let Some(seconds) = number(value.get(field)).filter(|seconds| *seconds > 0.0) {
+                span = Duration::try_from_secs_f64(seconds * unit).ok();
+                break;
+            }
+        }
+    }
+    let mut window = PlanWindow::new(name, if allowed { used } else { 100.0 })
+        .with_optional_reset(time_value(value.get("resets_at_ms")));
+    if let Some(span) = span {
+        window = window.with_span(span);
+    }
+    Some(window)
+}
+
+async fn read_session(
     reader: &Reader,
     query: &PlanQuery,
     host: &HostContext,

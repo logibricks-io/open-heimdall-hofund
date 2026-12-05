@@ -54,11 +54,11 @@ pub(crate) async fn poll_provider(
         .collect::<Vec<_>>();
     let several = enabled.len() > 1;
     let mut jobs = Vec::new();
-    for key in enabled {
+    for key in &enabled {
         if !crate::quota_refresh::key_matches(&key.id, &key.entry.name, user) {
             continue;
         }
-        match job(provider, &key, several, registry) {
+        match job(provider, &enabled, key, several, registry) {
             Ok(Some(job)) => jobs.push(job),
             Ok(None) => {}
             Err(error) => {
@@ -113,8 +113,8 @@ pub(crate) async fn poll(
             .collect::<Vec<_>>();
         let several = enabled.len() > 1;
         let mut jobs = Vec::new();
-        for key in enabled {
-            match job(provider, &key, several, registry) {
+        for key in &enabled {
+            match job(provider, &enabled, key, several, registry) {
                 Ok(Some(job)) => jobs.push(job),
                 Ok(None) => {}
                 Err(error) => {
@@ -160,18 +160,32 @@ fn host(root: &Path, limits: HttpLimits, job: &Job) -> Result<HostContext, Plugi
 
 fn job(
     provider: &Provider,
+    keys: &[ResolvedKey],
     key: &ResolvedKey,
     several: bool,
     registry: &Arc<dyn DaemonRegistry>,
 ) -> Result<Option<Job>, DaemonError> {
     let secret = hofund_secrets::resolve(&key.entry.key).map_err(show)?;
-    let bases = bases(provider, key.entry.plan.as_deref(), registry)?;
-    let mut query = PlanQuery::new(bases, secret.clone());
+    let plan_bases = bases(provider, key.entry.plan.as_deref(), registry)?;
+    let provider_bases = keys
+        .iter()
+        .filter_map(|key| bases(provider, key.entry.plan.as_deref(), registry).ok())
+        .flatten()
+        .collect();
+    let shared_plan = keys.iter().any(|other| {
+        other.id != key.id
+            && bases(provider, other.entry.plan.as_deref(), registry)
+                .is_ok_and(|other| other == plan_bases)
+    });
+    let mut query = PlanQuery::new(plan_bases, secret.clone());
     let access_id = option(provider, "access_key_id")?;
     let access_secret = option(provider, "secret_access_key")?;
     query = query
         .with_access_key(access_id, access_secret)
         .with_session_token(option(provider, "session_token")?)
+        .with_sibling_keys(several)
+        .with_shared_plan(shared_plan)
+        .with_provider_bases(provider_bases)
         .with_plan_url(option(provider, "plan_quota_url")?)
         .with_team(
             option(provider, "organization")?,
@@ -312,6 +326,8 @@ fn window_info(window: &hofund_plugin_api::PlanWindow) -> WindowInfo {
             amount: window.amount(),
             limit: window.limit(),
             unit: window.unit().to_owned(),
+            runs_out_at: window.runs_out_at().map(hofund_router::quota::quota_time),
+            runs_out: window.runs_out().unwrap_or(0.0),
             ..QuotaSpan::default()
         },
         blocking: window.blocking(),

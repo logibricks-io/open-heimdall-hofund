@@ -225,6 +225,180 @@ async fn p13_many_plan_keys_read_eight_at_a_time() {
     );
 }
 
+const fn d308_region(id: &'static str, root: &'static str) -> crate::registry::CompiledRegion {
+    crate::registry::CompiledRegion {
+        id,
+        name: id,
+        chat: root,
+        responses: "",
+        anthropic: root,
+        decide: "",
+        lists: false,
+        keys_url: "",
+        website: "",
+        site_host: "",
+        catalog: "",
+        models: None,
+        embeddings: &[],
+        drawers: &[],
+        videos: &[],
+    }
+}
+
+static D308_REGIONS: &[crate::registry::CompiledRegion] = &[
+    d308_region("metered", "https://metered.example.test/v1"),
+    d308_region("limited", "https://limited.example.test/v1"),
+];
+static D308_PRESET: crate::CompiledPreset = crate::CompiledPreset {
+    id: "mixed",
+    plugin: "test",
+    name: "Mixed",
+    kind: "relay",
+    short: "",
+    note: "",
+    catalog: "",
+    website: "",
+    keys_url: "",
+    site_host: "",
+    key_hint: "",
+    no_key: false,
+    no_list: false,
+    options_base: false,
+    hosts: false,
+    only: "",
+    models: &[],
+    header_hints: &[],
+    endpoint: "",
+    endpoint_hint: "",
+    endpoint_needed: "",
+    region_label: "",
+    decide: "",
+    chat: "",
+    responses: "",
+    anthropic: "",
+    generative: "",
+    realtime: "",
+    config: &[],
+    regions: D308_REGIONS,
+    zero_price_free: false,
+};
+
+struct D308Registry {
+    queries: Arc<std::sync::Mutex<Vec<PlanQuery>>>,
+}
+
+impl crate::DaemonRegistry for D308Registry {
+    fn factory(&self, id: &str) -> Option<Arc<dyn hofund_plugin_api::DynUpstreamFactory>> {
+        RegistryAdapter.factory(id)
+    }
+
+    fn is_kernel_factory(&self, id: &str) -> bool {
+        RegistryAdapter.is_kernel_factory(id)
+    }
+
+    fn builtin_factory_ids(&self) -> &'static [&'static str] {
+        RegistryAdapter.builtin_factory_ids()
+    }
+
+    fn builtin_protocols(&self) -> Vec<hofund_plugin_api::ProtocolId> {
+        RegistryAdapter.builtin_protocols()
+    }
+
+    fn find_preset(
+        &self,
+        id: &str,
+    ) -> Option<(&'static crate::CompiledPreset, Option<&'static str>)> {
+        (id == "mixed").then_some((&D308_PRESET, Some("metered")))
+    }
+
+    fn agents(&self) -> &'static [&'static hofund_plugin_api::AgentDescription] {
+        &[]
+    }
+
+    fn surfaces(&self) -> Vec<Arc<dyn hofund_plugin_api::InboundSurface>> {
+        Vec::new()
+    }
+
+    fn plan_quota(&self) -> Option<Arc<dyn hofund_plugin_api::PlanQuota>> {
+        struct Reader {
+            queries: Arc<std::sync::Mutex<Vec<PlanQuery>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl hofund_plugin_api::PlanQuota for Reader {
+            fn support(&self, _query: &PlanQuery) -> PlanSupport {
+                PlanSupport::Certain
+            }
+
+            async fn read(
+                &self,
+                query: &PlanQuery,
+                _host: &hofund_plugin_api::HostContext,
+            ) -> Result<Vec<PlanCard>, PluginError> {
+                self.queries.lock().expect("queries").push(query.clone());
+                Ok(Vec::new())
+            }
+        }
+
+        Some(Arc::new(Reader {
+            queries: Arc::clone(&self.queries),
+        }))
+    }
+}
+
+#[tokio::test]
+async fn d308_plan_queries_include_every_enabled_key_endpoint() {
+    let config = config(
+        "[[providers]]\nid = \"mixed\"\npreset = \"mixed\"\napi_key = \"first\"\nkey_plan = \"metered\"\n\
+         [[providers.keys]]\nkey = \"second\"\nplan = \"metered\"\n\
+         [[providers.keys]]\nkey = \"third\"\nplan = \"limited\"\n\
+         [[providers.keys]]\nkey = \"disabled\"\nplan = \"limited\"\non = false\n\
+         [[routes]]\nmodel = \"demo\"\nupstreams = [\"mixed\"]\n",
+    );
+    let dir = tempfile::tempdir().expect("dir");
+    let queries = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let registry: Arc<dyn crate::DaemonRegistry> = Arc::new(D308Registry {
+        queries: Arc::clone(&queries),
+    });
+    let quotas = Arc::new(QuotaStore::new(dir.path()));
+    super::poll_provider(
+        &config,
+        &dir.path().join("hofund.toml"),
+        Some(0),
+        &registry,
+        &quotas,
+        "mixed",
+        None,
+    )
+    .await;
+
+    let queries = queries.lock().expect("queries");
+    assert_eq!(queries.len(), 3);
+    let provider_bases = [
+        "https://metered.example.test/v1",
+        "https://metered.example.test/v1",
+        "https://metered.example.test/v1",
+        "https://metered.example.test/v1",
+        "https://limited.example.test/v1",
+        "https://limited.example.test/v1",
+    ];
+    let expected = [
+        ("first", "https://metered.example.test/v1", true),
+        ("second", "https://metered.example.test/v1", true),
+        ("third", "https://limited.example.test/v1", false),
+    ];
+    for (key, base, shared_plan) in expected {
+        let query = queries
+            .iter()
+            .find(|query| query.api_key() == key)
+            .expect("enabled key query");
+        assert_eq!(query.bases(), [base, base]);
+        assert_eq!(query.provider_bases(), provider_bases);
+        assert_eq!(query.has_shared_plan(), shared_plan);
+        assert!(query.has_sibling_keys());
+    }
+}
+
 fn plan_job(support: PlanSupport) -> Job {
     let mut card = Quota {
         provider: "plans".to_owned(),
@@ -342,4 +516,30 @@ fn p17_a_possible_plan_shows_a_failed_read_only_after_a_proven_one() {
     let cards = quotas.report(&["plans".to_owned()]);
     assert_eq!(cards.len(), 1);
     assert!(!cards[0].error.is_empty());
+}
+
+#[test]
+fn d308_plan_run_out_reaches_the_card_and_routing_allowance() {
+    let dir = tempfile::tempdir().expect("dir");
+    let quotas = QuotaStore::new(dir.path());
+    let now = UNIX_EPOCH + Duration::from_secs(1_900_000_000);
+    let runs_out_at = now + Duration::from_secs(3600);
+    record(
+        &quotas,
+        plan_job(PlanSupport::Certain),
+        Ok(vec![PlanCard::new("plan").with_windows(vec![
+            PlanWindow::new("Credits", 25.0)
+                .with_count(250.0, 1000.0, "credits")
+                .with_runs_out(Some(runs_out_at), Some(300.0)),
+        ])]),
+    );
+    let cards = quotas.report(&["plans".to_owned()]);
+    assert_eq!(
+        cards[0].windows[0].runs_out_at,
+        Some(hofund_router::quota::quota_time(runs_out_at))
+    );
+    assert_eq!(cards[0].windows[0].runs_out, 300.0);
+    let allowances = quotas.allowances(now);
+    assert_eq!(allowances[0].windows[0].runs_out_at, Some(runs_out_at));
+    assert_eq!(allowances[0].windows[0].runs_out, 300.0);
 }
