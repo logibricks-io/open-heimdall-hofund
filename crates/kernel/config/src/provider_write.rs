@@ -103,6 +103,7 @@ pub fn edit_provider_create(
 }
 
 /// Applies one provider patch while preserving unrelated fields.
+#[allow(clippy::too_many_arguments)]
 pub fn edit_provider_patch(
     text: &str,
     provider_id: &str,
@@ -111,6 +112,7 @@ pub fn edit_provider_patch(
     family: Option<Option<&str>>,
     base_url: Option<&str>,
     fallback: Option<&[String]>,
+    stream_off: Option<bool>,
 ) -> Result<String, ConfigError> {
     let mut document = text
         .parse::<DocumentMut>()
@@ -150,6 +152,13 @@ pub fn edit_provider_patch(
             array.push(entry.as_str());
         }
         table.insert("fallback", value(array));
+    }
+    if let Some(off) = stream_off {
+        if off {
+            table.insert("stream_off", value(true));
+        } else {
+            table.remove("stream_off");
+        }
     }
     Ok(document.to_string())
 }
@@ -395,7 +404,7 @@ pub fn validate_fallback_list(provider_id: &str, fallback: &[String]) -> Result<
 
 #[cfg(test)]
 mod tests {
-    use super::edit_provider_delete;
+    use super::{edit_provider_delete, edit_provider_patch};
     use crate::load;
 
     const BASE: &str = "\
@@ -403,6 +412,18 @@ mod tests {
 [[providers]]\nid = \"added\"\nprotocol = \"openai-chat\"\nbase_url = \"http://127.0.0.1/v1\"\napi_key = \"k\"\n\
 [[routes]]\nmodel = \"on-added\"\nupstreams = [\"added\"]\n\
 [[routes]]\nmodel = \"safe\"\nupstreams = [\"chat\"]\n";
+
+    #[test]
+    fn d312_provider_patch_toggles_stream_off() {
+        let off = edit_provider_patch(BASE, "chat", None, None, None, None, None, Some(true))
+            .expect("stream off");
+        assert!(off.contains("stream_off = true"), "{off}");
+        assert!(load(&off).expect("load").providers[0].stream_off);
+        let on = edit_provider_patch(&off, "chat", None, None, None, None, None, Some(false))
+            .expect("stream on");
+        assert!(!on.contains("stream_off"), "{on}");
+        assert!(!load(&on).expect("load").providers[0].stream_off);
+    }
 
     #[test]
     fn r7a_provider_delete_strips_routes_and_fallbacks_then_loads() {

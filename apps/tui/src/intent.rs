@@ -125,6 +125,8 @@ pub enum ControlIntent {
         family: Option<String>,
         /// New API root.
         base_url: Option<String>,
+        /// Whether to ask for whole replies and rebuild client streams.
+        stream_off: Option<bool>,
     },
     /// `DELETE /providers/{id}`.
     DeleteProvider {
@@ -493,6 +495,7 @@ impl fmt::Debug for ControlIntent {
                 listed,
                 family,
                 base_url,
+                stream_off,
             } => formatter
                 .debug_struct("PatchProvider")
                 .field("id", id)
@@ -501,6 +504,7 @@ impl fmt::Debug for ControlIntent {
                 .field("listed", listed)
                 .field("family", family)
                 .field("base_url", base_url)
+                .field("stream_off", stream_off)
                 .finish(),
             Self::DeleteProvider { id, revision } => formatter
                 .debug_struct("DeleteProvider")

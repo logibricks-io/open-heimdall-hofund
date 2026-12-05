@@ -695,6 +695,7 @@ ProviderPatchRequest.expected_revision
 ProviderPatchRequest.fallback
 ProviderPatchRequest.family
 ProviderPatchRequest.listed
+ProviderPatchRequest.stream_off
 ProviderPatchRequest.version
 ProviderPatchRequest::fn validate (& self) -> Result < () , ControlError >
 ProviderRenameRequest #[non_exhaustive] derives(Clone, Debug, PartialEq, Eq, Serialize, Deserialize) # [serde (deny_unknown_fields)]
@@ -745,6 +746,8 @@ ProviderSummary.protocol
 ProviderSummary.ready
 ProviderSummary.resting_models
 ProviderSummary.signed_out
+ProviderSummary.stream_off
+ProviderSummary.takes_stream_off
 ProviderTestRequest #[non_exhaustive] derives(Clone, Debug, PartialEq, Eq, Serialize, Deserialize) # [serde (deny_unknown_fields)]
 ProviderTestRequest.models
 ProviderTestRequest.version

@@ -32,6 +32,7 @@ pub(crate) enum FieldKey {
     BaseUrl,
     ApiKey,
     Quirks,
+    Stream,
     MaxOutputTokens,
     Header(String),
     Option(String),
@@ -60,7 +61,7 @@ pub(crate) struct Pairs {
 }
 
 const FIELDS: &str = "preset, protocol, base_url (url), api_key (key), quirks, \
-max_output_tokens, header.<name>, option.<name>, refresh, auto_include, \
+stream, max_output_tokens, header.<name>, option.<name>, refresh, auto_include, \
 models.url, models";
 
 /// What the key of a `k=v` pair names.
@@ -80,6 +81,7 @@ fn name(key: &str) -> Option<Name> {
         "base_url" | "url" => FieldKey::BaseUrl,
         "api_key" | "key" => FieldKey::ApiKey,
         "quirks" => FieldKey::Quirks,
+        "stream" => FieldKey::Stream,
         "max_output_tokens" => FieldKey::MaxOutputTokens,
         "refresh" | "models.refresh" => FieldKey::Refresh,
         "auto_include" | "auto-include" | "models.auto_include" => FieldKey::AutoInclude,
@@ -137,6 +139,15 @@ pub(crate) fn parse_pairs(pairs: &[&str], verb: &str) -> Result<Pairs, String> {
                 "max_output_tokens must be a whole number, got `{value}`"
             ));
         }
+        let value = if key == FieldKey::Stream {
+            match value.to_ascii_lowercase().as_str() {
+                "off" | "whole" | "no" => "true".to_owned(),
+                "on" | "default" | "yes" | "" => String::new(),
+                _ => return Err(format!("stream=on|off, not `{value}`")),
+            }
+        } else {
+            value
+        };
         parsed.fields.push(Field { key, value });
     }
     Ok(parsed)
@@ -251,6 +262,13 @@ fn apply_fields(table: &mut Table, fields: &[Field]) {
             FieldKey::BaseUrl => set_str(table, "base_url", text),
             FieldKey::ApiKey => set_str(table, "api_key", text),
             FieldKey::Quirks => set_str(table, "quirks", text),
+            FieldKey::Stream => {
+                if text.is_empty() {
+                    table.remove("stream_off");
+                } else {
+                    put(table, "stream_off", value(true));
+                }
+            }
             FieldKey::MaxOutputTokens => match text.parse::<i64>() {
                 Ok(number) => put(table, "max_output_tokens", value(number)),
                 Err(_) => {
@@ -1278,6 +1296,26 @@ url = \"http://list\"\n\n[providers.headers]\nX-A = \"1\"\n\n[providers.options]
         let error = block_on(apply_edit(&api, &set("ghost", Vec::new()))).expect_err("ghost");
         assert_eq!(String::from(error), "unknown provider `ghost`");
         assert!(api.applies.lock().expect("applies").is_empty());
+    }
+
+    #[test]
+    fn d312_stream_field_writes_off_and_restores_the_default() {
+        for value in ["off", "whole", "no"] {
+            let pairs = parse_pairs(&[&format!("stream={value}")], "set").expect("off");
+            let edited = edit_text(BASE, &set("chat", pairs.fields)).expect("edit off");
+            assert!(edited.contains("stream_off = true"), "{edited}");
+        }
+        for value in ["on", "default", "yes"] {
+            let off = parse_pairs(&["stream=off"], "set").expect("off");
+            let pairs = parse_pairs(&[&format!("stream={value}")], "set").expect("on");
+            let edited = edit_text(
+                &edit_text(BASE, &set("chat", off.fields)).expect("off"),
+                &set("chat", pairs.fields),
+            )
+            .expect("edit on");
+            assert!(!edited.contains("stream_off"), "{edited}");
+        }
+        assert!(parse_pairs(&["stream=sometimes"], "set").is_err());
     }
 
     #[test]

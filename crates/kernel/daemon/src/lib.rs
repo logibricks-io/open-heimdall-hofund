@@ -2000,6 +2000,12 @@ fn build_plugin(
     registry: &Arc<dyn DaemonRegistry>,
 ) -> Result<adapt::ProviderAdapter, DaemonError> {
     let plugin_id = plugin_for(provider, planned, registry);
+    if provider.stream_off && !registry.is_kernel_factory(&plugin_id) {
+        return Err(DaemonError::new(format!(
+            "provider `{}` cannot use stream_off with an external provider plugin",
+            provider.id
+        )));
+    }
     let raw = raw_for(provider, planned, endpoint, registry)?;
     let upstream = build_raw_plugin(
         provider,
@@ -2197,6 +2203,9 @@ fn raw_from_endpoint(
         raw.insert("preset", RawValue::String(preset.clone()));
     }
     raw.insert("api_key", RawValue::String(endpoint.api_key.clone()));
+    if provider.stream_off {
+        raw.insert("stream_off", RawValue::Boolean(true));
+    }
     raw.insert(
         "credential",
         RawValue::String(credential_name(endpoint.credential).to_owned()),

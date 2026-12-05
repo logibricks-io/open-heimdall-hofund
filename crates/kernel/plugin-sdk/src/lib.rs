@@ -78,6 +78,7 @@ pub mod register;
 pub mod role_price;
 pub mod rsa;
 pub mod sigv4;
+pub mod stream_off;
 pub mod time;
 pub mod transport;
 pub mod uuid;

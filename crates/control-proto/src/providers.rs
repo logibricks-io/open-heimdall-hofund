@@ -70,6 +70,12 @@ pub struct ProviderSummary {
     /// Whether the provider appears in agent model pickers.
     #[serde(default = "default_true")]
     pub listed: bool,
+    /// Whether replies are requested whole and rebuilt as client streams.
+    #[serde(default)]
+    pub stream_off: bool,
+    /// Whether this keyed kernel provider offers the streaming switch.
+    #[serde(default)]
+    pub takes_stream_off: bool,
     /// Last model-list error, sanitized.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub list_error: String,
@@ -540,6 +546,9 @@ pub struct ProviderPatchRequest {
     /// Replaces fallback route ids (`provider/model` or `group/id`).
     #[serde(default)]
     pub fallback: Option<Vec<String>>,
+    /// Asks for whole replies and rebuilds the client's requested stream.
+    #[serde(default)]
+    pub stream_off: Option<bool>,
 }
 
 impl ProviderPatchRequest {

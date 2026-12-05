@@ -1355,9 +1355,11 @@ edits its [[subscriptions]] entry.
 matching config entry, keeping comments and layout,
 and apply it against the revision they read; when another writer changed
 the file first, the edit is rebuilt on a fresh read, up to three tries.
-Fields: preset, protocol, base_url (url), api_key (key), quirks,
+Fields: preset, protocol, base_url (url), api_key (key), quirks, stream,
 max_output_tokens, header.<name>, option.<name>, refresh, auto_include
 (comma-separated), and models.url. An empty value removes the field.
+`stream=off` asks for whole replies and rebuilds a client's requested stream;
+`stream=on` restores the default streamed upstream request.
 `models=a,b` sets the picks as `models <id> a b` does. `id=` is refused:
 renaming a provider is not supported yet. `rm` does not move agents or
 routes off the provider; a route that still names it fails the apply.

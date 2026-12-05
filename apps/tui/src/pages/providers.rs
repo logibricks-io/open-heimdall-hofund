@@ -126,7 +126,7 @@ impl ProviderPage {
         match &self.mode {
             Mode::List => (
                 "j/k row   enter models   a add   e key   t test   m refresh   b balances",
-                "o on/off   u listed   w address   f family   dd delete   r reload   g check",
+                "o on/off   u listed   s stream   w address   f family   dd delete   r reload   g check",
             ),
             Mode::Models(_) => (
                 "j/k model   enter toggle   x reset   ctrl+r refresh   esc back",
@@ -416,6 +416,7 @@ impl ProviderPage {
             KeyCode::Char('f') => self.begin_family(),
             KeyCode::Char('o') => self.patch_flag(true),
             KeyCode::Char('u') => self.patch_flag(false),
+            KeyCode::Char('s') => self.toggle_stream(),
             KeyCode::Char('d') => self.delete_key(),
             _ => PageEffect::none(),
         }
@@ -755,6 +756,7 @@ impl ProviderPage {
                         listed: None,
                         family: Some(buffer),
                         base_url: None,
+                        stream_off: None,
                     },
                 )
             }
@@ -775,6 +777,7 @@ impl ProviderPage {
                         listed: None,
                         family: None,
                         base_url: Some(buffer),
+                        stream_off: None,
                     },
                 )
             }
@@ -812,6 +815,7 @@ impl ProviderPage {
                     listed: None,
                     family: None,
                     base_url: None,
+                    stream_off: None,
                 },
             )
         } else {
@@ -824,9 +828,37 @@ impl ProviderPage {
                     listed: Some(!row.listed),
                     family: None,
                     base_url: None,
+                    stream_off: None,
                 },
             )
         }
+    }
+
+    fn toggle_stream(&mut self) -> PageEffect {
+        let Some(row) = self.selected().cloned() else {
+            return PageEffect::flash("no provider selected", false);
+        };
+        if !row.takes_stream_off {
+            return PageEffect::flash(
+                "streaming is fixed for signed-in accounts and provider plugins",
+                false,
+            );
+        }
+        let Some(revision) = self.revision() else {
+            return PageEffect::flash("configuration revision is unknown; press r", false);
+        };
+        PageEffect::mutation(
+            "saving streaming",
+            ControlIntent::PatchProvider {
+                id: row.id,
+                revision,
+                enabled: None,
+                listed: None,
+                family: None,
+                base_url: None,
+                stream_off: Some(!row.stream_off),
+            },
+        )
     }
 
     fn delete_key(&mut self) -> PageEffect {
@@ -1217,6 +1249,28 @@ mod tests {
             revision(),
         );
         page
+    }
+
+    #[test]
+    fn d312_stream_toggle_targets_only_a_keyed_kernel_provider() {
+        let mut keyed = provider("keyed");
+        keyed.takes_stream_off = true;
+        let external = provider("external");
+        let mut page = ProviderPage::default();
+        page.apply_load(vec![keyed, external], Vec::new(), revision());
+        let effect = page.on_key(character('s'));
+        assert!(matches!(
+            effect.intents.as_slice(),
+            [ControlIntent::PatchProvider {
+                id,
+                stream_off: Some(true),
+                ..
+            }] if id == "keyed"
+        ));
+        page.on_key(character('j'));
+        let blocked = page.on_key(character('s'));
+        assert!(blocked.intents.is_empty());
+        assert!(blocked.flash.unwrap().0.contains("streaming is fixed"));
     }
 
     #[test]

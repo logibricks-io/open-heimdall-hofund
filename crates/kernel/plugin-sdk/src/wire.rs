@@ -138,6 +138,7 @@ enum Method {
 
 /// Where and how [`execute`] sends a call. [`Debug`] omits header values.
 #[derive(Clone)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct Target {
     protocol: ProtocolId,
     base_url: String,
@@ -155,6 +156,7 @@ pub struct Target {
     classify: Option<StatusClassify>,
     state: Arc<hofund_quirks::RequestState>,
     allocation_quota_rate: bool,
+    stream_off: bool,
     chatgpt_codex_zstd: bool,
     request_body_gzip: bool,
     observe: Option<Observe>,
@@ -182,6 +184,7 @@ impl Target {
             classify: None,
             state: Arc::new(hofund_quirks::RequestState::default()),
             allocation_quota_rate: false,
+            stream_off: false,
             chatgpt_codex_zstd: false,
             request_body_gzip: false,
             observe: None,
@@ -240,6 +243,13 @@ impl Target {
     #[must_use]
     pub const fn allocation_quota_rate(mut self, enabled: bool) -> Self {
         self.allocation_quota_rate = enabled;
+        self
+    }
+
+    /// Asks streamed requests for whole replies and rebuilds the client stream.
+    #[must_use]
+    pub const fn stream_off(mut self, enabled: bool) -> Self {
+        self.stream_off = enabled;
         self
     }
 
@@ -364,6 +374,7 @@ impl fmt::Debug for Target {
             .field("classify", &self.classify.is_some())
             .field("state", &self.state)
             .field("allocation_quota_rate", &self.allocation_quota_rate)
+            .field("stream_off", &self.stream_off)
             .field("chatgpt_codex_zstd", &self.chatgpt_codex_zstd)
             .field("request_body_gzip", &self.request_body_gzip)
             .field("observe", &self.observe.is_some())
@@ -428,11 +439,14 @@ fn folds_any(request: &Request) -> bool {
 }
 
 /// A 2xx response from [`send`] whose body is not read yet.
+#[allow(clippy::struct_excessive_bools)]
 pub struct Sent {
     response: HttpResponse,
     codec: &'static dyn Codec,
     cross_protocol: bool,
     streaming: bool,
+    asked_whole: bool,
+    inbound: ProtocolId,
     unwrap: Option<Unwrap>,
     watch: Option<(usize, Watch)>,
     observe: Option<Observe>,
@@ -449,6 +463,8 @@ impl fmt::Debug for Sent {
             .field("codec", &self.codec.id())
             .field("cross_protocol", &self.cross_protocol)
             .field("streaming", &self.streaming)
+            .field("asked_whole", &self.asked_whole)
+            .field("inbound", &self.inbound)
             .field("unwrap", &self.unwrap.is_some())
             .field("watch", &self.watch.as_ref().map(|(limit, _)| *limit))
             .field("observe", &self.observe.is_some())
@@ -467,10 +483,18 @@ impl Sent {
     /// stream reports an upstream failure.
     pub async fn complete(self) -> Result<Completion, PluginError> {
         let (codec, cross_protocol, streaming) = (self.codec, self.cross_protocol, self.streaming);
+        let inbound = self.inbound;
+        let reconstruct = self.asked_whole && !is_event_stream(&self.response);
         let allocation_quota_rate = self.allocation_quota_rate;
         let messages_base = self.messages_base.clone();
         let body = self.into_body();
-        if cross_protocol {
+        if reconstruct {
+            if cross_protocol {
+                whole_decoded(body, codec, inbound, allocation_quota_rate, messages_base).await
+            } else {
+                whole_raw(body, codec, allocation_quota_rate, messages_base).await
+            }
+        } else if cross_protocol {
             decoded(body, codec, streaming, allocation_quota_rate, messages_base).await
         } else {
             raw(body, codec, streaming, allocation_quota_rate, messages_base).await
@@ -524,17 +548,16 @@ impl Sent {
 
     /// The body with the observe, the watch, and the unwrap applied, in that order.
     fn into_body(self) -> BodyStream {
+        let streaming = self.streaming && (!self.asked_whole || is_event_stream(&self.response));
         let mut body = self.response.into_body();
         if let Some(observe) = self.observe {
             body = observed(body, observe);
         }
-        if self.streaming
-            && let Some((limit, watch)) = self.watch
-        {
+        if streaming && let Some((limit, watch)) = self.watch {
             body = watched(body, limit, watch);
         }
         if let Some(unwrap) = self.unwrap {
-            body = unwrapped(body, unwrap, self.streaming);
+            body = unwrapped(body, unwrap, streaming);
         }
         body
     }
@@ -693,8 +716,13 @@ pub async fn send(
 ) -> Result<Sent, PluginError> {
     let (codec, prepare, path) = route(target.protocol)?;
     let cross_protocol = codec.id() != inbound.as_str();
+    let mut request = request;
     let streaming = request.stream;
-    let method = if streaming {
+    let asked_whole = streaming && target.stream_off;
+    if asked_whole {
+        request.stream = false;
+    }
+    let method = if request.stream {
         Method::Stream
     } else {
         Method::Generate
@@ -712,7 +740,7 @@ pub async fn send(
         let model = request.model.clone();
         let body = prepare_body(target, codec, request, prepare, inbound)?;
         (
-            converse_call(target, &model, streaming, body)?.1,
+            converse_call(target, &model, streaming && !asked_whole, body)?.1,
             String::new(),
         )
     } else {
@@ -727,9 +755,17 @@ pub async fn send(
         };
         let body = prepare_body(target, codec, request, prepare, inbound)?;
         let (body, added) = rewritten(target.rewrite.as_ref(), body);
+        let body = if asked_whole {
+            crate::stream_off::whole_request_body(codec, body)
+        } else {
+            body
+        };
         let mut call = call(target, codec, secret, url.clone())?;
         for (name, value) in added {
             call = call.replace_header(&name, value, true);
+        }
+        if asked_whole {
+            call = call.replace_header("accept", "application/json", false);
         }
         let mut body = body;
         if target.chatgpt_codex_zstd {
@@ -758,6 +794,8 @@ pub async fn send(
         codec,
         cross_protocol,
         streaming,
+        asked_whole,
+        inbound,
         unwrap: target.unwrap.clone(),
         watch: None,
         observe,
@@ -1705,6 +1743,80 @@ async fn collect(mut body: BodyStream) -> Result<Vec<u8>, PluginError> {
     Ok(bytes)
 }
 
+fn is_event_stream(response: &HttpResponse) -> bool {
+    response
+        .headers()
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("text/event-stream"))
+}
+
+async fn whole_raw(
+    body: BodyStream,
+    codec: &dyn Codec,
+    allocation_quota_rate: bool,
+    messages_base: Option<String>,
+) -> Result<Completion, PluginError> {
+    let bytes = collect(body).await?;
+    if let Some(error) = carried_error(&bytes, allocation_quota_rate) {
+        return Err(account_off_stream(messages_base.as_deref(), error));
+    }
+    if crate::stream_off::is_stream(&bytes) {
+        return raw(
+            BodyStream::from_bytes(bytes),
+            codec,
+            true,
+            allocation_quota_rate,
+            messages_base,
+        )
+        .await;
+    }
+    let bytes = crate::stream_off::whole_as_stream(codec, &bytes).unwrap_or(bytes);
+    Ok(tag_codec(
+        codec,
+        Completion::Raw(BodyStream::from_bytes(bytes)),
+    ))
+}
+
+async fn whole_decoded(
+    body: BodyStream,
+    codec: &dyn Codec,
+    inbound: ProtocolId,
+    allocation_quota_rate: bool,
+    messages_base: Option<String>,
+) -> Result<Completion, PluginError> {
+    let bytes = collect(body).await?;
+    if crate::stream_off::is_stream(&bytes) {
+        return decoded(
+            BodyStream::from_bytes(bytes),
+            codec,
+            true,
+            allocation_quota_rate,
+            messages_base,
+        )
+        .await;
+    }
+    if let Some(error) = carried_error(&bytes, allocation_quota_rate) {
+        return Err(account_off_stream(messages_base.as_deref(), error));
+    }
+    let mut response = codec
+        .decode_response(&bytes)
+        .map_err(|error| PluginError::decode(error.to_string()))?;
+    hofund_codec::service_tier::retain_response_tier(&mut response);
+    let events = crate::stream_off::response_events(response, inbound.as_str())
+        .into_iter()
+        .map(|mut event| {
+            event.strip_extensions();
+            hofund_codec::service_tier::retain_served_tier(&mut event);
+            Ok(event)
+        });
+    Ok(tag_codec(
+        codec,
+        Completion::Stream(Box::pin(futures_util::stream::iter(events))),
+    ))
+}
+
 async fn decoded(
     body: BodyStream,
     codec: &dyn Codec,
@@ -2156,6 +2268,8 @@ pub async fn decode_upstream_response(
         codec,
         cross_protocol,
         streaming: true,
+        asked_whole: false,
+        inbound,
         unwrap: None,
         watch: None,
         observe: None,
@@ -2188,6 +2302,133 @@ mod tests {
 
     const LINE: &str =
         "x-anthropic-billing-header: cc_version=2.1.197; cc_entrypoint=cli; cch=abc;";
+
+    async fn d312_assert_whole_raw_error(codec: &dyn Codec, body: &[u8]) {
+        let expected = super::carried_error(body, false).expect("carried error");
+        let result = super::whole_raw(
+            hofund_plugin_api::BodyStream::from_bytes(body.to_vec()),
+            codec,
+            false,
+            None,
+        )
+        .await;
+        let Err(error) = result else {
+            panic!("error envelope became a stream");
+        };
+        assert_eq!(error.status(), expected.status());
+    }
+
+    #[tokio::test]
+    async fn d312_sdk_generative_error_is_checked_before_streaming() {
+        d312_assert_whole_raw_error(
+            &GenerativeLanguage,
+            br#"{"error":{"code":503,"message":"unavailable","status":"UNAVAILABLE"}}"#,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn d312_sdk_generative_array_error_is_checked_before_streaming() {
+        let element = br#"{"error":{"code":503,"message":"unavailable","status":"UNAVAILABLE"}}"#;
+        let array = br#"[{"error":{"code":503,"message":"unavailable","status":"UNAVAILABLE"}}]"#;
+        let expected = super::carried_error(element, false)
+            .expect("element error")
+            .status();
+        let native = super::whole_raw(
+            hofund_plugin_api::BodyStream::from_bytes(array.as_slice()),
+            &GenerativeLanguage,
+            false,
+            None,
+        )
+        .await;
+        let translated = super::whole_decoded(
+            hofund_plugin_api::BodyStream::from_bytes(array.as_slice()),
+            &GenerativeLanguage,
+            ProtocolId::OPENAI_CHAT,
+            false,
+            None,
+        )
+        .await;
+        let Err(native_error) = native else {
+            panic!("array error became a native stream");
+        };
+        let Err(translated_error) = translated else {
+            panic!("array error became a translated stream");
+        };
+        assert_eq!(native_error.status(), expected);
+        assert_eq!(translated_error.status(), expected);
+    }
+
+    #[tokio::test]
+    async fn d312_sdk_messages_error_is_checked_before_streaming() {
+        d312_assert_whole_raw_error(
+            &AnthropicMessages,
+            br#"{"id":"msg","type":"message","role":"assistant","model":"demo","content":[],"error":{"message":"invalid request","type":"invalid_request_error"}}"#,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn d312_sdk_responses_error_is_checked_before_streaming() {
+        d312_assert_whole_raw_error(
+            &OpenAiResponses,
+            br#"{"id":"resp","object":"response","status":"failed","model":"demo","output":[],"error":{"code":"server_error","message":"upstream failed"}}"#,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn d312_sdk_empty_chat_choices_error_is_checked_before_streaming() {
+        d312_assert_whole_raw_error(
+            &OpenAiChat,
+            br#"{"id":"chatcmpl","object":"chat.completion","model":"demo","choices":[],"error":{"message":"upstream failed","type":"server_error"}}"#,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn d312_sdk_normal_whole_reply_still_becomes_a_stream() {
+        let completion = super::whole_raw(
+            hofund_plugin_api::BodyStream::from_bytes(
+                br#"{"id":"chatcmpl","object":"chat.completion","model":"demo","choices":[{"index":0,"message":{"role":"assistant","content":"pong"},"finish_reason":"stop"}]}"#.as_slice(),
+            ),
+            &OpenAiChat,
+            false,
+            None,
+        )
+        .await
+        .expect("normal reply");
+        let hofund_plugin_api::Completion::Raw(mut body) = completion.peel() else {
+            panic!("expected raw stream");
+        };
+        let mut bytes = Vec::new();
+        while let Some(chunk) = body.next_chunk().await {
+            bytes.extend_from_slice(&chunk.expect("chunk"));
+        }
+        let events = OpenAiChat.decode_stream(&bytes).expect("Chat stream");
+        assert!(
+            events.iter().any(
+                |event| matches!(event, StreamEvent::TextDelta(delta) if delta.text == "pong")
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn d312_sdk_unlabelled_event_body_uses_failure_peek() {
+        let result = super::whole_raw(
+            hofund_plugin_api::BodyStream::from_bytes(
+                b"data: {\"error\":{\"message\":\"upstream failed\",\"type\":\"server_error\"}}\n\n".as_slice(),
+            ),
+            &OpenAiChat,
+            false,
+            None,
+        )
+        .await;
+        let Err(error) = result else {
+            panic!("event error became a successful stream");
+        };
+        assert_eq!(error.status(), Some(502));
+    }
 
     #[test]
     fn d262_unchanged_rewrite_keeps_encoded_bytes() {
@@ -3093,6 +3334,8 @@ mod tests {
                 codec: &OpenAiResponses,
                 cross_protocol,
                 streaming: true,
+                asked_whole: false,
+                inbound: hofund_plugin_api::ProtocolId::OPENAI_RESPONSES,
                 unwrap: None,
                 watch: None,
                 observe: None,
@@ -3249,6 +3492,8 @@ mod tests {
                 codec: &OpenAiChat,
                 cross_protocol: false,
                 streaming: false,
+                asked_whole: false,
+                inbound: hofund_plugin_api::ProtocolId::OPENAI_CHAT,
                 unwrap: None,
                 watch: None,
                 observe: Some(Arc::new(move |chunk| {

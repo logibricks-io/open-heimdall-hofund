@@ -28,6 +28,7 @@ pub(crate) fn summarize_provider(
     summary.name = provider.name.clone();
     summary.enabled = provider.enabled;
     summary.listed = provider.listed;
+    summary.stream_off = provider.stream_off;
     summary.family = provider.family.clone();
     summary.base_url = provider.base_url.clone();
     summary.preset = provider.preset.clone();
@@ -40,6 +41,7 @@ pub(crate) fn summarize_provider(
         .collect();
     if let Ok(planned) = planned {
         summary.kind = plugin_for(provider, &planned, registry);
+        summary.takes_stream_off = registry.is_kernel_factory(&summary.kind);
         summary.protocol = protocol_of(planned.wire).to_owned();
     }
     summary.key_masked = provider_keys::masked(&provider.api_key);
