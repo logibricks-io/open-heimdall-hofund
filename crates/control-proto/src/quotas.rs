@@ -147,6 +147,9 @@ pub struct QuotaSpan {
     /// How much is lost at runsOutAt.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub runs_out: f64,
+    /// How much of what remains outlasts the reset, in the provider's unit.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub outlasts: f64,
     /// A prepaid wallet amount, where used and remaining are not shares.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub balance: Option<f64>,
@@ -836,11 +839,13 @@ mod tests {
             pool: "shared".to_owned(),
             runs_out_at: Some(QuotaTime::new("2026-10-30T17:34:42Z")),
             runs_out: 18.44,
+            outlasts: 20.0,
             balance: Some(6291.0),
         };
         let value = serde_json::to_value(span).expect("span JSON");
         assert_eq!(value["runsOutAt"], "2026-10-30T17:34:42Z");
         assert_eq!(value["runsOut"], 18.44);
+        assert_eq!(value["outlasts"], 20.0);
         assert_eq!(value["balance"], 6291.0);
         for key in [
             "unlimited",
@@ -856,6 +861,7 @@ mod tests {
             "pool",
             "runsOutAt",
             "runsOut",
+            "outlasts",
             "balance",
         ] {
             assert!(value.get(key).is_some(), "missing {key}: {value}");

@@ -881,6 +881,7 @@ QuotaSpan.balance
 QuotaSpan.display
 QuotaSpan.limit
 QuotaSpan.name
+QuotaSpan.outlasts
 QuotaSpan.pool
 QuotaSpan.remaining
 QuotaSpan.resets_at

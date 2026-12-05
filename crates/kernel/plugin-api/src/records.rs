@@ -99,6 +99,7 @@ impl Account {
 
 /// One quota window returned by a poll.
 #[derive(Clone, Debug, PartialEq)]
+#[allow(clippy::struct_excessive_bools)]
 #[non_exhaustive]
 pub struct QuotaWindow {
     name: String,
@@ -106,6 +107,7 @@ pub struct QuotaWindow {
     limit: Option<u64>,
     resets_at: Option<SystemTime>,
     blocking: bool,
+    aside: bool,
     trial_credits: bool,
     scope_model: Option<String>,
     models: Vec<String>,
@@ -116,6 +118,7 @@ pub struct QuotaWindow {
     unit: String,
     runs_out_at: Option<SystemTime>,
     runs_out: Option<f64>,
+    outlasts: f64,
     window_span: Option<Duration>,
     pool: String,
     /// The vendor refused further use of this window until it resets.
@@ -202,6 +205,7 @@ impl QuotaWindow {
             limit,
             resets_at,
             blocking: true,
+            aside: false,
             trial_credits: false,
             scope_model: None,
             models: Vec::new(),
@@ -212,6 +216,7 @@ impl QuotaWindow {
             unit: String::new(),
             runs_out_at: None,
             runs_out: None,
+            outlasts: 0.0,
             window_span: None,
             pool: String::new(),
             held: false,
@@ -233,6 +238,13 @@ impl QuotaWindow {
     #[must_use]
     pub const fn with_blocking(mut self, blocking: bool) -> Self {
         self.blocking = blocking;
+        self
+    }
+
+    /// Excludes this display window from routing without changing its card.
+    #[must_use]
+    pub const fn with_aside(mut self, aside: bool) -> Self {
+        self.aside = aside;
         self
     }
 
@@ -288,6 +300,13 @@ impl QuotaWindow {
         self
     }
 
+    /// Sets how much of what remains outlasts the reset, in the provider's unit.
+    #[must_use]
+    pub fn with_outlasts(mut self, outlasts: f64) -> Self {
+        self.outlasts = outlasts.max(0.0);
+        self
+    }
+
     /// Sets the known window length for routing and history.
     #[must_use]
     pub const fn with_window_span(mut self, span: Duration) -> Self {
@@ -332,6 +351,12 @@ impl QuotaWindow {
         self.runs_out
     }
 
+    /// How much of what remains outlasts the reset, in the provider's unit.
+    #[must_use]
+    pub const fn outlasts(&self) -> f64 {
+        self.outlasts
+    }
+
     /// Window length, when the vendor reports one.
     #[must_use]
     pub const fn window_span(&self) -> Option<Duration> {
@@ -348,6 +373,12 @@ impl QuotaWindow {
     #[must_use]
     pub const fn blocking(&self) -> bool {
         self.blocking
+    }
+
+    /// Whether this display window is excluded from routing.
+    #[must_use]
+    pub const fn aside(&self) -> bool {
+        self.aside
     }
 
     /// Whether this is a remaining trial or bonus credit window.
