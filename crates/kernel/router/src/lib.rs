@@ -1134,6 +1134,8 @@ impl Router {
             served: self.served_models(),
             drain_moves: ordered.drain_moves,
             over_window,
+            first_outage: None,
+            resort: None,
             saw_other: false,
             clear_placeholder_served: false,
             walk_started: wait_hook
@@ -2148,9 +2150,13 @@ struct DispatchState {
     needs_room: Option<u64>,
     /// `fit` members whose known window cannot hold the estimate. Asked only
     /// as a last resort, after every member that may hold it is out of quota
-    /// or credit.
+    /// or credit, or failed before output with an upstream outage.
     over_window: Vec<Hop>,
-    /// A fitting member already failed for a reason other than quota or credit.
+    /// The first earlier outage, retained so it can be told if the resort fails too.
+    first_outage: Option<(String, String, PluginError)>,
+    /// The allowance or outage failure that caused the over-window members to be asked.
+    resort: Option<(String, String, PluginError)>,
+    /// A fitting member already failed for a reason other than quota, credit, or outage.
     saw_other: bool,
     missing_detail: String,
     wait_hook: Option<Arc<dyn WaitHook>>,
@@ -2406,6 +2412,20 @@ fn allowance_failure(error: &PluginError) -> bool {
     patience::spent(error)
 }
 
+/// An upstream's own 5xx failure or a dial failure before any output.
+fn outage_failure(error: &PluginError) -> bool {
+    if patience::spent(error) || decision::outgrown(error) || decision::content_refused(error) {
+        return false;
+    }
+    match error.kind() {
+        PluginErrorKind::Connect => true,
+        PluginErrorKind::Status => error
+            .status()
+            .is_some_and(|status| (500..=599).contains(&status)),
+        _ => false,
+    }
+}
+
 fn region_key(provider: &str, model: &str) -> String {
     format!("{provider}\0{model}")
 }
@@ -2558,8 +2578,15 @@ impl DispatchState {
         (!asking.is_empty()).then_some(asking)
     }
 
+    fn last_error(&self) -> Option<&PluginError> {
+        self.last
+            .as_ref()
+            .map(|(_, error)| error)
+            .or_else(|| self.first_outage.as_ref().map(|(_, _, error)| error))
+    }
+
     fn take_hand_on(&mut self) -> Option<Vec<usize>> {
-        let error = &self.last.as_ref()?.1;
+        let error = self.last_error()?;
         let allows = self.policy.allows(error) || decision::asks_next(error);
         let failure = hand_on_failure(error, allows, self.now())?;
         let cooldowns = self.cooldowns.clone()?;
@@ -2718,12 +2745,31 @@ impl DispatchState {
             }
             break;
         }
-        let last = self.last.map(|(upstream_id, error)| {
-            let model = self.last_model.as_deref().unwrap_or(&self.request.model);
+        let latest_model = self
+            .last_model
+            .take()
+            .unwrap_or_else(|| self.request.model.clone());
+        let latest = self
+            .last
+            .take()
+            .map(|(upstream_id, error)| (upstream_id, latest_model, error));
+        let failure = match (self.resort.take(), latest) {
+            (Some(resort), Some(latest)) => {
+                if decision::outgrown(&latest.2) {
+                    Some(latest)
+                } else {
+                    Some(resort)
+                }
+            }
+            (Some(resort), None) => Some(resort),
+            (None, latest) => latest,
+        }
+        .or_else(|| self.first_outage.take());
+        let last = failure.map(|(upstream_id, model, error)| {
             let error = if decision::region_refused(&error) {
-                decision::with_region_agent_note(error, model)
+                decision::with_region_agent_note(error, &model)
             } else {
-                decision::refusal_told(error, model, &upstream_id)
+                decision::refusal_told(error, &model, &upstream_id)
             };
             (upstream_id, error)
         });
@@ -3140,6 +3186,12 @@ impl DispatchState {
                             try_status(&error),
                             fail_text(&error),
                         );
+                        if let Some((resort_id, _, resort)) = self.resort.take() {
+                            return Err(RouterError::Upstream {
+                                upstream_id: resort_id,
+                                error: resort,
+                            });
+                        }
                         return Err(RouterError::Upstream { upstream_id, error });
                     }
                     self.note_try(
@@ -3180,12 +3232,14 @@ impl DispatchState {
                     } else {
                         PoolMemberPatience::Inherited
                     };
-                    if !allowance_failure(&error) {
+                    let retain_outage = if !allowance_failure(&error) {
                         // A passing failure of the member that is currently
                         // last is replanned. It is not an earlier failure;
                         // the try after that replan is the one that counts.
-                        self.note_other_if_another_follows(asking, index, &error);
-                    }
+                        self.note_other_if_another_follows(asking, index, &error)
+                    } else {
+                        false
+                    };
                     if let Some(failure) =
                         patience::busy(&error, index, member_patience, self.now())
                     {
@@ -3202,8 +3256,14 @@ impl DispatchState {
                     if patience::spent(&error) && !error.scopes_model() {
                         self.mark_pace_drain(&hop);
                     }
-                    self.last = Some((upstream_id, error));
-                    self.last_model = Some(upstream_model);
+                    if retain_outage {
+                        self.first_outage = Some((upstream_id, upstream_model, error));
+                        self.last = None;
+                        self.last_model = None;
+                    } else {
+                        self.last = Some((upstream_id, error));
+                        self.last_model = Some(upstream_model);
+                    }
                 }
             }
         }
@@ -3356,15 +3416,15 @@ impl DispatchState {
     }
 
     /// Puts the left-out members on the ask list when the final try failed
-    /// for quota or credit, and no earlier fitting member failed for another
-    /// reason. A refusal, a passing retry, or an overflow does not qualify.
+    /// for quota, credit, or an upstream outage, and no earlier fitting member
+    /// failed for another reason. A refusal or an overflow does not qualify.
     /// A member already resting for quota or credit stays out.
     fn take_over_window(&mut self) -> Option<Vec<usize>> {
         if self.over_window.is_empty() || self.saw_other {
             return None;
         }
-        let error = &self.last.as_ref()?.1;
-        if !allowance_failure(error) {
+        let error = self.last_error()?;
+        if !allowance_failure(error) && !outage_failure(error) {
             return None;
         }
         let extra: Vec<Hop> = std::mem::take(&mut self.over_window)
@@ -3389,6 +3449,17 @@ impl DispatchState {
         if extra.is_empty() {
             return None;
         }
+        self.resort = self.first_outage.take().or_else(|| {
+            let model = self
+                .last_model
+                .take()
+                .unwrap_or_else(|| self.request.model.clone());
+            self.last
+                .take()
+                .map(|(upstream_id, error)| (upstream_id, model, error))
+        });
+        self.last = None;
+        self.last_model = None;
         let mut asking = Vec::new();
         for primary in extra {
             asking.extend(self.push_primary_with_alternates(primary));
@@ -3397,16 +3468,22 @@ impl DispatchState {
     }
 
     /// A non-allowance failure counts as earlier only when another fitting
-    /// member is still to be asked.
+    /// member is still to be asked. Returns whether the caller must retain this
+    /// first outage; later outages neither block the resort nor replace it.
     fn note_other_if_another_follows(
         &mut self,
         asking: &[usize],
         index: usize,
         error: &PluginError,
-    ) {
-        if self.another_fitting_follows(asking, index, error) {
-            self.saw_other = true;
+    ) -> bool {
+        if !self.another_fitting_follows(asking, index, error) {
+            return false;
         }
+        if outage_failure(error) {
+            return self.first_outage.is_none();
+        }
+        self.saw_other = true;
+        false
     }
 
     fn another_fitting_follows(&self, asking: &[usize], index: usize, error: &PluginError) -> bool {
