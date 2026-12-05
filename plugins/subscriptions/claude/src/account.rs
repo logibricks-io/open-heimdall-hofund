@@ -9,7 +9,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use hofund_plugin_api::{AccountId, HostContext, PluginError, SpawnRequest};
+use hofund_plugin_api::{AccountId, AccountLease, HostContext, PluginError, SpawnRequest};
 
 use crate::COMMAND;
 use crate::launcher;
@@ -81,10 +81,12 @@ pub(crate) async fn refresh(
     let command = launcher::ClaudeCommand::resolve(host, configured, COMMAND).await?;
     let dir = account_dir(host, account)?;
     creds::private_dir(&dir)?;
+    let lease = ensure_config_dir_sign_in(host, &dir, lease, &blob).await?;
     let file = dir.join(creds::CREDENTIALS_FILE);
     let ran = run_command(host, &command, &dir, &file, &stored, &profile, &blob).await;
     let read_back = read_back_credentials(host, &dir).await;
     let _ = std::fs::remove_file(&file);
+    let read_back = read_back?;
     let status = ran?;
     if crate::creds::logged_in_says_no(status.as_ref()) {
         let lapsed = blob.with_flag(creds::LAPSED, true);
@@ -133,6 +135,7 @@ pub(crate) async fn read_usage(
     let command = launcher::ClaudeCommand::resolve(host, configured, COMMAND).await?;
     let dir = account_dir(host, account)?;
     creds::private_dir(&dir)?;
+    let lease = ensure_config_dir_sign_in(host, &dir, lease, &blob).await?;
     let file = dir.join(creds::CREDENTIALS_FILE);
     let now = host.clock().now();
     let _cleanup = CredentialFileCleanup(&file);
@@ -153,6 +156,7 @@ pub(crate) async fn read_usage(
     .await;
     let read_back = read_back_credentials(host, &dir).await;
     let _ = std::fs::remove_file(&file);
+    let read_back = read_back?;
     if let Some(rotated) = read_back.filter(|rotated| rotated.text != stored) {
         let updated = blob.with_text(creds::CREDENTIALS, &rotated.text);
         lease.commit(None, updated.to_secret()).await?;
@@ -160,10 +164,36 @@ pub(crate) async fn read_usage(
     parsed
 }
 
-async fn read_back_credentials(host: &HostContext, dir: &Path) -> Option<creds::Credentials> {
-    keychain::read_sign_in(host, dir, ReadContext::ConfigDir, false)
-        .await
-        .map(|(credentials, _)| credentials)
+async fn ensure_config_dir_sign_in(
+    host: &HostContext,
+    dir: &Path,
+    lease: AccountLease,
+    blob: &SecretObject,
+) -> Result<AccountLease, PluginError> {
+    let read = keychain::read_config_dir_sign_in(host, dir, false).await?;
+    if matches!(
+        &read,
+        keychain::ConfigDirSignIn::Empty | keychain::ConfigDirSignIn::FileEmpty
+    ) {
+        let lapsed = blob.clone().with_flag(creds::LAPSED, true);
+        lease.commit(None, lapsed.to_secret()).await?;
+        if matches!(&read, keychain::ConfigDirSignIn::FileEmpty) {
+            let _ = std::fs::remove_file(dir.join(creds::CREDENTIALS_FILE));
+        }
+        return Err(PluginError::auth(creds::LAPSED_REASON));
+    }
+    Ok(lease)
+}
+
+async fn read_back_credentials(
+    host: &HostContext,
+    dir: &Path,
+) -> Result<Option<creds::Credentials>, PluginError> {
+    Ok(
+        keychain::read_sign_in_result(host, dir, ReadContext::ConfigDir, false)
+            .await?
+            .map(|(credentials, _)| credentials),
+    )
 }
 
 /// Keeps headless Claude Code from registering the `claude-cli://` handler.
@@ -237,6 +267,7 @@ pub(crate) async fn ask(
     let command = launcher::ClaudeCommand::resolve(host, configured, COMMAND).await?;
     let dir = account_dir(host, account)?;
     creds::private_dir(&dir)?;
+    let lease = ensure_config_dir_sign_in(host, &dir, lease, &blob).await?;
     let file = dir.join(creds::CREDENTIALS_FILE);
     let work = dir.join("warmup-run");
     // Armed before the first write so every early return removes both.
@@ -256,7 +287,7 @@ pub(crate) async fn ask(
     let proxy = blob.text(crate::proxy::PROXY_KEY);
     let run_result = run_warmup_command(host, &command, &dir, &work, model, proxy, &mut last).await;
 
-    let read_back = read_back_credentials(host, &dir).await;
+    let read_back = read_back_credentials(host, &dir).await?;
     if let Some(rotated) = read_back.filter(|rotated| rotated.text != stored) {
         let updated = blob.with_text(creds::CREDENTIALS, &rotated.text);
         lease.commit(None, updated.to_secret()).await?;
