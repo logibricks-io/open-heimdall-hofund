@@ -4,9 +4,12 @@
 
 mod command_code;
 mod control_plans;
+mod glm_search;
 mod key_balances;
 mod key_plans;
 mod stepfun;
+
+pub use glm_search::{SearchHit, glm_search, glm_search_endpoint};
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -553,5 +556,7 @@ fn add_months(at: SystemTime, months: i64) -> Option<SystemTime> {
     UNIX_EPOCH.checked_add(Duration::from_secs(seconds as u64))
 }
 
+#[cfg(test)]
+mod d305_glm_search_tests;
 #[cfg(test)]
 mod tests;

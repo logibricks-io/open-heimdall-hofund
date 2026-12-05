@@ -348,6 +348,7 @@ transport::Call::async fn send_with_retry (self , http : & HttpHandle , attempts
 transport::Call::fn bearer (self , token : & SecretString) -> Result < Self , PluginError >
 transport::Call::fn bytes (mut self , body : impl AsRef < [u8] >) -> Self
 transport::Call::fn credential (self , style : CredentialStyle , secret : & SecretString ,) -> Result < Self , PluginError >
+transport::Call::fn delete (uri : impl Into < String >) -> Self
 transport::Call::fn get (uri : impl Into < String >) -> Self
 transport::Call::fn header (mut self , name : impl Into < String > , value : impl Into < String >) -> Self
 transport::Call::fn idempotent (mut self , idempotent : bool) -> Self
